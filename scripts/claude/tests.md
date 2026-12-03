@@ -322,8 +322,9 @@ Tests require:
 2. **HAFBE schema**: Installed and synced (by `sync` job)
 3. **PostgREST**: Running for API tests
 
-CI pins the HAfAH dependency for `hafah-install` to the retained image digest
-for commit `fe9aaf53`, because its short-SHA tag is no longer available.
+CI pins the HAfAH dependency for `hafah-install` to the image digest of HAfAH
+commit `42768f6b`, because hive/hafah's registry cleanup policy deletes commit-hash
+tags older than 7 days; `.aidev/runtime/Dockerfile` pins the same digest.
 `.gitlab-ci.yml` sets `HAFAH_REGISTRY` to the image path ending in `@sha256`
 and `HAFAH_VERSION` to the digest; Compose joins these values with `:`.
 
