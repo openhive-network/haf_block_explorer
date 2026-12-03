@@ -12,7 +12,8 @@
 #     default branch as CI's pattern-test clones it
 #   + HAfAH's SQL sources at /opt/hafah, from the HAfAH image CI's
 #     docker/docker-compose.yml installs (HAFAH_REGISTRY/HAFAH_VERSION in
-#     .gitlab-ci.yml, HAfAH 42768f6b): haf_block_explorer's SQL calls hafah_backend
+#     .gitlab-ci.yml, HAfAH release tag 1.29.0-rc2, which the registry cleanup
+#     policy keeps): haf_block_explorer's SQL calls hafah_backend
 #   + the OpenResty of Dockerfile.rewriter's base image (common-ci-configuration's
 #     nginx at 1d952fd1, with the hive.rpc_form module) at its own path, and the
 #     Alpine loader and libraries it links (the loader reads its library path from
@@ -24,8 +25,8 @@ ARG BASE_IMAGE
 # FROM; move both together.
 FROM registry.gitlab.syncad.com/hive/common-ci-configuration/nginx@sha256:ca1b31e7818d68fe66e7d63b077668495cebe1c67e9b3d9776397f586262405b AS rewriter
 
-# HAFAH_VERSION in .gitlab-ci.yml; move both together.
-FROM registry.gitlab.syncad.com/hive/hafah@sha256:fa903fa0a00b80a151d2930a257a304e33d65e7e54063def7e61e4b5a25d9f9f AS hafah
+# hafah:1.29.0-rc2, HAFAH_VERSION in .gitlab-ci.yml; move both together.
+FROM registry.gitlab.syncad.com/hive/hafah@sha256:577502ab19e9eb1ffa129103eb36b1e771106b95a3392527707aaa108632a87a AS hafah
 
 FROM ${BASE_IMAGE}
 

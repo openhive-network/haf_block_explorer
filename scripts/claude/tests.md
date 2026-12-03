@@ -323,8 +323,10 @@ Tests require:
 3. **PostgREST**: Running for API tests
 
 CI pins the HAfAH dependency for `hafah-install` to the image digest of HAfAH
-commit `42768f6b`, because hive/hafah's registry cleanup policy deletes commit-hash
-tags older than 7 days; `.aidev/runtime/Dockerfile` pins the same digest.
+release tag `1.29.0-rc2`, because hive/hafah's registry cleanup policy keeps release
+tags (`v.+`, `1\..+`), while commit-hash tags are re-pushed by rebuilds (changing
+their digest) and deleted after 7 days; `.aidev/runtime/Dockerfile` pins the same
+digest. When moving the pin, choose another release tag's digest.
 `.gitlab-ci.yml` sets `HAFAH_REGISTRY` to the image path ending in `@sha256`
 and `HAFAH_VERSION` to the digest; Compose joins these values with `:`.
 
