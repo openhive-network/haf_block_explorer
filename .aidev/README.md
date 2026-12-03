@@ -50,7 +50,7 @@ outside does not leave them syncing on the server.
 
 **HAfAH.** haf_block_explorer's SQL calls `hafah_backend` (account ids, operation
 bodies, paging), so HAfAH is installed first, as CI's compose does from the HAfAH image
-`.gitlab-ci.yml` pins (`HAFAH_REGISTRY`/`HAFAH_VERSION`, HAfAH fe9aaf53). The runtime
+`.gitlab-ci.yml` pins (`HAFAH_REGISTRY`/`HAFAH_VERSION`, HAfAH 42768f6b). The runtime
 image copies that image's sources to `/opt/hafah`; when `HAFAH_VERSION` moves, move
 the `hafah` stage of `runtime/Dockerfile` with it (AIDEV rebuilds). `reinstall` leaves HAfAH
 installed.
