@@ -171,6 +171,7 @@ quick_test_setup:
   - when: never
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
 
 # =============================================================================
 # Data Preparation Jobs (use pre-built images from registry)
@@ -191,6 +192,7 @@ prepare_haf_data:
   - echo "Using HAF image:${HAF_IMAGE_NAME} (commit:${HAF_COMMIT})"
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
 
 .docker-base-build-template:
   extends: .docker_image_builder_job_template
@@ -244,6 +246,7 @@ prepare_haf_data:
     echo -e "\e[0Ksection_end:$(date +%s):build\r\e[0K"
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
 
 docker-setup-docker-image-build:
   extends: .docker-base-build-template
@@ -292,6 +295,7 @@ image-driver-options-test:
     echo -e "\e[0Ksection_end:$(date +%s):tests\r\e[0K"
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
 
 extract-swagger-json:
   extends: .filter_out_swagger_json
@@ -306,6 +310,7 @@ extract-swagger-json:
     GIT_SUBMODULE_STRATEGY: none
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
 
 generate-wax-spec:
   extends: .generate_swagger_package
@@ -326,6 +331,7 @@ generate-wax-spec:
     artifacts: true
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
 
 .hafbe_python_api_package:
   rules:
@@ -341,6 +347,7 @@ generate-wax-spec:
     GIT_SUBMODULE_STRATEGY: none
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
 
 generate_python_api_client:
   extends:
@@ -560,6 +567,7 @@ sync:
   - public-runner-docker
   - data-cache-storage
   - fast
+  - $RUNNER_TRUST
 
 sync_with_mock_data:
   extends: .docker_image_builder_job_template
@@ -753,6 +761,7 @@ sync_with_mock_data:
   - public-runner-docker
   - data-cache-storage
   - fast
+  - $RUNNER_TRUST
 
 # =============================================================================
 # TEST JOB BASE TEMPLATE (Docker Compose)
@@ -849,6 +858,7 @@ sync_with_mock_data:
   - public-runner-docker
   - data-cache-storage
   - fast
+  - $RUNNER_TRUST
 
 # =============================================================================
 # TAVERN TEST TEMPLATE
@@ -1123,6 +1133,7 @@ deploy-wax-spec-dev-package:
     artifacts: true
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
 
 deploy-wax-spec-production-public-npm:
   extends: .registry_npmjs_org_deploy_package_template
@@ -1148,6 +1159,7 @@ deploy-wax-spec-production-public-npm:
     artifacts: true
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
 
 cleanup_haf_cache_manual:
   extends: .cleanup_cache_manual_template
@@ -1158,3 +1170,4 @@ cleanup_haf_cache_manual:
   - public-runner-docker
   - data-cache-storage
   - fast
+  - $RUNNER_TRUST
