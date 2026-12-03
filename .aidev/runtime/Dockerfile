@@ -25,7 +25,7 @@ ARG BASE_IMAGE
 FROM registry.gitlab.syncad.com/hive/common-ci-configuration/nginx@sha256:ca1b31e7818d68fe66e7d63b077668495cebe1c67e9b3d9776397f586262405b AS rewriter
 
 # HAFAH_VERSION in .gitlab-ci.yml; move both together.
-FROM registry.gitlab.syncad.com/hive/hafah@sha256:fa903fa0a00b80a151d2930a257a304e33d65e7e54063def7e61e4b5a25d9f9f AS hafah
+FROM registry.gitlab.syncad.com/hive/hafah@sha256:6e53a67f182309c3e8b005243b25a2240dd06fedae04605c392f90b1831e56f2 AS hafah
 
 FROM ${BASE_IMAGE}
 
