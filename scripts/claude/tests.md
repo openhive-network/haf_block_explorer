@@ -322,11 +322,13 @@ Tests require:
 2. **HAFBE schema**: Installed and synced (by `sync` job)
 3. **PostgREST**: Running for API tests
 
-CI pins the HAfAH dependency for `hafah-install` to the image digest of HAfAH
-commit `42768f6b`, because hive/hafah's registry cleanup policy deletes commit-hash
-tags older than 7 days; `.aidev/runtime/Dockerfile` pins the same digest.
-`.gitlab-ci.yml` sets `HAFAH_REGISTRY` to the image path ending in `@sha256`
-and `HAFAH_VERSION` to the digest; Compose joins these values with `:`.
+CI pins the HAfAH dependency for `hafah-install` to the kept tag `pin-42768f6b`
+together with its digest (HAfAH commit `42768f6b`). hive/hafah's registry cleanup
+policy deletes commit-hash tags older than 7 days but exempts `pin-*` tags, so the
+`pin-` tag is what keeps the image alive; a bare digest would be orphaned once its
+commit tag is removed or re-pushed. `.aidev/runtime/Dockerfile` pins the same
+`tag@digest`. `.gitlab-ci.yml` sets `HAFAH_REGISTRY` to the image path and
+`HAFAH_VERSION` to `pin-42768f6b@sha256:<digest>`; Compose joins these values with `:`.
 
 `pattern-test-with-mock-data` additionally requires the mock cache (`sync_with_mock_data` job, sync stage). That job:
 - Checks NFS for a cached `haf_hafbe_mock` image; on miss, falls back to the HAFBE sync cache as base
