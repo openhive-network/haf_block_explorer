@@ -257,8 +257,11 @@ setup_api() {
       exit 1
     fi
     psql "$POSTGRES_ACCESS" -v "ON_ERROR_STOP=on" -c "TRUNCATE TABLE hafbe_app.version; INSERT INTO hafbe_app.version(git_hash) VALUES ('$HAFBE_GIT_HASH');"
-  else
+  elif [[ -f "$HAFBE_DIR/scripts/set_version_in_sql.pgsql" ]]; then
     psql "$POSTGRES_ACCESS" -v "ON_ERROR_STOP=on" -f "$HAFBE_DIR/scripts/set_version_in_sql.pgsql"
+  else
+    # An image built without GIT_COMMIT_SHA has neither the hash nor the generated file.
+    echo "WARNING: HAFBE_GIT_HASH is empty and scripts/set_version_in_sql.pgsql is absent; leaving hafbe_app.version unchanged" >&2
   fi
 
   echo "Configuring permissions..."
