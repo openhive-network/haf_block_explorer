@@ -107,6 +107,66 @@ verification:
 # Capability grants for target-side code. Empty until this project needs one.
 capabilities: []
 
+# The images CI's docker-setup-docker-image-build job builds (scripts/ci-helpers/
+# build_instance.sh: docker-bake.hcl's `full` target, then Dockerfile.rewriter's
+# `without_tag` stage), published by AIDEV as `:<8-char sha>` after every promote to
+# branches.integration, in the repositories CI pushes to. CI's image jobs stay until a
+# promote has published through here.
+#
+# A publish builds from a git archive export with no .git, so neither image takes a
+# per-commit build arg: the commit's GIT_* labels are left empty (AIDEV writes the
+# revision label itself) and the main image's version, which install_app.sh records, is
+# stamped as HAFBE_GIT_HASH. API_VERSION stays the Dockerfile's `dev`: the export has
+# no tags for `git describe`. With no per-commit content, a promote that touches none of
+# an image's `inputs` re-tags its previous digest instead of building.
+#
+# `inputs` are what each Dockerfile COPYs from the context (the main image's
+# version-calculation stage copies the whole context but keeps only endpoints/), plus
+# .dockerignore, which shapes the context. docker-bake.hcl is CI's alone: the publish
+# does not read it.
+publish:
+  images:
+    - name: haf-block-explorer
+      repository: registry.gitlab.syncad.com/hive/haf_block_explorer
+      dockerfile: Dockerfile
+      context: .
+      target: full
+      args:
+        GIT_CURRENT_BRANCH: ${AIDEV_COMMIT_BRANCH}
+      inputs:
+        - .dockerignore
+        - backend
+        - endpoints
+        - db
+        - scripts/install_app.sh
+        - scripts/process_blocks.sh
+        - scripts/uninstall_app.sh
+        - scripts/generate_version_sql.sh
+        - docker/scripts/docker_entrypoint.sh
+        - docker/scripts/block-processing-healthcheck.sh
+        # Only scripts/btracker_parallel.py is copied, but a gitlink bump is the
+        # submodule's path in a diff.
+        - submodules/btracker
+      stamp_env: {HAFBE_GIT_HASH: "${AIDEV_COMMIT_SHA}"}
+    - name: postgrest-rewriter
+      repository: registry.gitlab.syncad.com/hive/haf_block_explorer/postgrest-rewriter
+      dockerfile: Dockerfile.rewriter
+      context: .
+      # CI's target for a short-sha tag; `with_tag` only adds a release version label.
+      target: without_tag
+      args:
+        GIT_CURRENT_BRANCH: ${AIDEV_COMMIT_BRANCH}
+      inputs:
+        - .dockerignore
+        - docker/haf_block_explorer_nginx.conf.template
+        - docker/rewriter_entrypoint.sh
+        - endpoints/rewrite_rules.conf
+        - endpoints/rpc_arguments.lua
+  # No `stable`: AIDEV never moves develop or master here (see `branches`).
+  channels:
+    integration: integration
+  credentials: hive-registry
+
 # Database queries planned against a captured full-scale shape (aidev
 # docs/operations/db-shape.md, docs/architecture/project-profile.md). `aidev db
 # shape plan/compare/hypo/check` install this tree's SQL (hafbe and the balance

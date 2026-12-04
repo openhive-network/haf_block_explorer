@@ -115,6 +115,7 @@ HAFBE uses these PostgreSQL schema prefixes:
 | `endpoints/endpoint_schema.sql` | All PostgREST endpoint definitions |
 | `backend/utilities/blocksearch.sql` | Block search utilities |
 | `.gitlab-ci.yml` | CI/CD pipeline configuration |
+| `.aidev/project.yaml` `publish:` | Images AIDEV builds and pushes on every promote; see `.aidev/README.md` |
 
 ## HAF Integration
 

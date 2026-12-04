@@ -205,3 +205,26 @@ a slot resolves (the base's digest at adoption) and does not need to move.
 
 A base update that breaks a check is fixed forward here (or in ccc); reproducing an
 older tool version is not a goal.
+
+## Published images (`publish:`)
+
+After every promote to `aidev/integration`, AIDEV builds the images CI's
+`docker-setup-docker-image-build` job builds and pushes them as `:<8-char sha>` to the same
+repositories (`registry.gitlab.syncad.com/hive/haf_block_explorer` and
+`…/postgrest-rewriter`), moving `:integration` on both (aidev
+`docs/operations/project-release.md`, *Publishing*). The login is the `hive-registry`
+project secret. CI's image jobs are still in place.
+
+A publish builds from a `git archive` export: there is no `.git`, and the export has no
+tags. So the image takes no per-commit build argument. The commit that `/version`
+reports comes from `HAFBE_GIT_HASH`, which the publish stamps into the image's config
+and `scripts/install_app.sh` records at install time. A tree install with no
+`HAFBE_GIT_HASH` still applies `scripts/set_version_in_sql.pgsql`. CI sets the variable
+from `GIT_COMMIT_SHA`. `API_VERSION` stays `dev` in a published image, because the
+export has no tags for `git describe`, and the GIT_* labels are left empty.
+
+Each image's `inputs` lists what its Dockerfile copies from the build context, plus
+`.dockerignore`. When a promote touches none of an image's `inputs`, the publish
+re-tags the previous digest instead of building (`reused-unchanged`). If you add a
+`COPY` to `Dockerfile` or `Dockerfile.rewriter`, add its source to that image's
+`inputs`; otherwise a change to that file is never built.

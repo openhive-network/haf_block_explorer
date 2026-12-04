@@ -251,7 +251,15 @@ setup_api() {
   psql "$POSTGRES_ACCESS" -v "ON_ERROR_STOP=on" -f "$HAFBE_DIR/endpoints/proposals/get_proposal_votes.sql"
 
   echo "Setting application version..."
-  psql "$POSTGRES_ACCESS" -v "ON_ERROR_STOP=on" -f "$HAFBE_DIR/scripts/set_version_in_sql.pgsql"
+  if [[ -n "${HAFBE_GIT_HASH:-}" ]]; then
+    if [[ ! "$HAFBE_GIT_HASH" =~ ^[0-9a-f]{40}$ ]]; then
+      echo "ERROR: HAFBE_GIT_HASH '$HAFBE_GIT_HASH' is not a full commit hash" >&2
+      exit 1
+    fi
+    psql "$POSTGRES_ACCESS" -v "ON_ERROR_STOP=on" -c "TRUNCATE TABLE hafbe_app.version; INSERT INTO hafbe_app.version(git_hash) VALUES ('$HAFBE_GIT_HASH');"
+  else
+    psql "$POSTGRES_ACCESS" -v "ON_ERROR_STOP=on" -f "$HAFBE_DIR/scripts/set_version_in_sql.pgsql"
+  fi
 
   echo "Configuring permissions..."
   psql "$POSTGRES_ACCESS" -v "ON_ERROR_STOP=on" -c "SET ROLE hafbe_owner;GRANT USAGE ON SCHEMA hafbe_app TO hafbe_user;"

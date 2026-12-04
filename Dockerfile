@@ -24,7 +24,6 @@ USER hived
 
 COPY --chown=hived:users . /home/hived/src
 WORKDIR /home/hived/src
-RUN scripts/generate_version_sql.sh $(pwd)
 RUN find . -name 'endpoint_schema.sql' -o -name 'hafah_openapi.sql' | while read -r f; do \
          sed -i 's|"version": "[^"]*"|"version": "'"$API_VERSION"'"|' "$f"; \
          sed -i 's|^  version: .*|  version: '"$API_VERSION"'|' "$f"; \
@@ -87,7 +86,10 @@ COPY --chown=hived:users submodules/btracker/scripts/btracker_parallel.py /home/
 COPY --chown=hived:users scripts/uninstall_app.sh /home/hived/haf_block_explorer/scripts/uninstall_app.sh
 COPY --chown=hived:users scripts/generate_version_sql.sh /home/hived/haf_block_explorer/scripts/generate_version_sql.sh
 COPY --chown=hived:users docker/scripts/docker_entrypoint.sh /home/hived/haf_block_explorer/scripts/docker_entrypoint.sh
-COPY --from=version-calculcation --chown=hived:users /home/hived/src/scripts/set_version_in_sql.pgsql /home/hived/haf_block_explorer/scripts/set_version_in_sql.pgsql
+# install_app.sh records this commit as the application version. It is an environment
+# variable rather than a file generated from .git so that AIDEV's publish (a git archive
+# export, no .git) can stamp it into an image it reuses unchanged for a later commit.
+ENV HAFBE_GIT_HASH="$GIT_COMMIT_SHA"
 
 WORKDIR /home/hived/haf_block_explorer/scripts
 
