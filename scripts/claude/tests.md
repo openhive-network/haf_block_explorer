@@ -122,7 +122,8 @@ serial driver (a WARNING for the last two) while 4 adds
 `--process-python=btracker_parallel:process_blocks`, exports `BTRACKER_SCHEMA` and the value,
 and lets `import btracker_parallel` succeed; then it runs the real legacy `main()` through the script and stops
 it with SIGTERM; only lines starting `ERROR:` (optionally `psql:<src>: `), less the
-cancel that stops it, fail that case. It re-runs `install_app.sh --only-hafbe` over an old-name `hafbe_app` row
+cancel that stops it, fail that case. It then terminates the leftover `block_explorer_block_processing`
+backends of its own database only: other clones of a shared HAF run their syncs under that name. It re-runs `install_app.sh --only-hafbe` over an old-name `hafbe_app` row
 (must fail naming the remedy and leave the row) and over a paused `haf_block_explorer` row
 (must succeed and keep `paused`), and on a HAF with `hive._app_broken_reason` (haf#454) or
 `hive._missing_app_process_procedure` (haf#403) checks that
@@ -223,6 +224,17 @@ row, none on a block of the stored today window and one when the stored window i
 that `witness_votes_change_today_start()` equals `witness_votes_cache_window_start()` in UTC and
 `America/New_York`. Everything is rolled back; the role must be a member of `hafbe_owner` (it
 replaces that function inside the transaction).
+
+### Staged Operations Test
+`tests/staged_operations/run_test.sh` (CI job `regression-test`, as `haf_admin`; AIDEV's
+`regression` step as its `staged_operations` case) checks `hafbe_app.count_ops_in_range` against
+`operations_view` on the latest 1000 blocks hafbe_app processed: first with the installed HAF;
+then, when that HAF lacks `hive.app_attach_staged_operations` (hive/haf#561), against a double of
+it holding every operation of the range and the block on each side. A covered range must be
+attached once as `hafbe_app`, give the same counts, and change when an operation is taken out of
+the stage (it was read); a single block, a range the stage does not cover and a stage lacking an
+operation type must give the counts of `operations_view` without reading the stage. Everything is
+rolled back; the role must be able to create functions in schema `hive`.
 
 ### Performance Tests
 JMeter-based load testing to measure endpoint throughput and identify bottlenecks.

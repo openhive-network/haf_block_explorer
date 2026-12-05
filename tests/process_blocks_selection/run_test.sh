@@ -207,8 +207,11 @@ run_legacy() {
     PATH_FIRST="$work_dir/real_legacy" RUN_TIMEOUT=20 RUN_FOREGROUND=1 \
         run_process_blocks --stop-at-block="$at" > "$work_dir/legacy.out" || status=$?
     out="$(cat "$work_dir/legacy.out")"
+    # Only this database's: other databases of the server (other runs' clones of a shared
+    # HAF) run block processors under the same application name.
     sql "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-         WHERE application_name = 'block_explorer_block_processing' AND pid <> pg_backend_pid()" >/dev/null
+         WHERE application_name = 'block_explorer_block_processing' AND datname = current_database()
+           AND pid <> pg_backend_pid()" >/dev/null
     if [ -n "$(error_lines "$out")" ]; then
         fail "$name: exit $status" "$out"; return
     fi

@@ -160,7 +160,7 @@ All processing functions are in `db/process_*.sql` files.
 | `single_processing()` | `single_processing.sql` | Processes individual blocks in live mode (installed after the `process_*.sql` files it calls) |
 | `process_account_stats()` | `process_account_stats.sql` | Account creation, recovery, voting rights |
 | `process_account_ops_count()` | `process_account_ops_count.sql` | Operation count per account (forking context only; `finalize_account_ops_count()` fills it at the end of massive sync) |
-| `process_block_operations()` | `process_block_operations.sql` | Op counts per block + daily/monthly per-op-type rollups (single scan, three sinks) |
+| `process_block_operations()` | `process_block_operations.sql` | Op counts per block + daily/monthly per-op-type rollups (single scan, three sinks). The counts come from `count_ops_in_range()`: a multi-block batch HAF's operation stage covers (hive/haf#561, `haf_staged_operations()` attaches it as `hafbe_app`; NULL without `hive.app_attach_staged_operations`, when `hive.operation_stage_op_types()` lacks any type of `hafd.operation_types`, or when the range is not staged) is counted from the stage, any other range from `operations_view`. Never another app's temp tables (btracker's `_btracker_ops_batch` holds only its own types) |
 | `process_transaction_stats()` | `process_transaction_stats.sql` | Daily/monthly transaction aggregations |
 | `process_witness_stats()` | `process_witness_stats.sql` | Witness properties and metadata |
 | `process_witness_votes()` | `process_witness_votes.sql` | Witness votes and proxy assignments |

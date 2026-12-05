@@ -11,8 +11,9 @@ load_expected_witness_props, run hafbe_test.compare_accounts() (search path
 hafbe_app), hafbe_test.compare_witnesses() (search path hafbe_bal) and
 hafbe_test.compare_wallet_stats() and hafbe_test.compare_account_ops_count(), and
 fail when hafbe_test.differing_accounts, differing_witnesses, differing_wallet_days
-or differing_ops_counts has rows. Then tests/witness_votes_cache/run_test.sh and
-tests/witness_votes_change_by_cause/run_test.sh, which CI's regression-test also runs.
+or differing_ops_counts has rows. Then tests/witness_votes_cache/run_test.sh,
+tests/witness_votes_change_by_cause/run_test.sh and tests/staged_operations/run_test.sh,
+which CI's regression-test also runs.
 
 The one difference is the loading: load_expected_data.py calls the load
 function once per record, one round trip each (92,462 accounts), which takes
@@ -139,7 +140,7 @@ def main(out: str) -> int:
         ok, message = run_ops_count(conn)
         print(("PASS " if ok else "FAIL ") + message)
         cases.append(("ops_count", ok, message, time.monotonic() - t0))
-    for name in ("witness_votes_cache", "witness_votes_change_by_cause"):
+    for name in ("witness_votes_cache", "witness_votes_change_by_cause", "staged_operations"):
         t0 = time.monotonic()
         ok, message = run_sql_test(name, url)
         print(("PASS " if ok else "FAIL ") + message)
