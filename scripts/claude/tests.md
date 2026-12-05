@@ -122,7 +122,8 @@ serial driver (a WARNING for the last two) while 4 adds
 `--process-python=btracker_parallel:process_blocks`, exports `BTRACKER_SCHEMA` and the value,
 and lets `import btracker_parallel` succeed; then it runs the real legacy `main()` through the script and stops
 it with SIGTERM; only lines starting `ERROR:` (optionally `psql:<src>: `), less the
-cancel that stops it, fail that case. It re-runs `install_app.sh --only-hafbe` over an old-name `hafbe_app` row
+cancel that stops it, fail that case. It then terminates the leftover `block_explorer_block_processing`
+backends of its own database only: other clones of a shared HAF run their syncs under that name. It re-runs `install_app.sh --only-hafbe` over an old-name `hafbe_app` row
 (must fail naming the remedy and leave the row) and over a paused `haf_block_explorer` row
 (must succeed and keep `paused`), and on a HAF with `hive._app_broken_reason` (haf#454) or
 `hive._missing_app_process_procedure` (haf#403) checks that
