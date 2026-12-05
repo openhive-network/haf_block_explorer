@@ -22,7 +22,13 @@
 #     keeps the CREATE TABLE of the tables added since the shape was captured
 #     (hafbe_app.wallet_stats_by_day, hafbe_app.witness_votes_cache_state,
 #     hafbe_app.witness_votes_change_by_cause, its _state and _start), empty and without
-#     statistics;
+#     statistics, and the copy of db/btracker_app.sql keeps the asset_table seed and
+#     retry_history_tables_freeze(), which the balance tracker's installer needs;
+#   - the balance tracker's db/order_stats_rollups.sql and db/withdraw_delayed_vests.sql
+#     are empty, as in its own .aidev/shape-apply.sh: they create and register tables
+#     in the HAF context the shape restores without rows;
+#   - install_app.sh's call of hafbe_app.register_haf_indexes_before_index_phase()
+#     (defined in db/hafbe_app.sql) is dropped: the shape registers no HAF index;
 #   - db/drop_proposal_payments.sql is empty: it unregisters and drops the
 #     proposal_payments ledger of installs made before it was removed, through the HAF
 #     context the shape restores without rows, and no API statement reads the table;
@@ -64,6 +70,18 @@ for f in db/hafbe_app.sql submodules/btracker/db/btracker_app.sql submodules/rep
 done
 echo "-- the proposal_payments upgrade drop does not run on the shape (.aidev/shape-apply.sh)" \
     > "$stage/db/drop_proposal_payments.sql"
+# The install's last step registers HAF table indexes through db/hafbe_app.sql's
+# register_haf_indexes_before_index_phase(), which the stub leaves out: the shape
+# registers no index, so the copy drops the call.
+sed -i '/hafbe_app\.register_haf_indexes_before_index_phase()/d' "$stage/scripts/install_app.sh"
+if grep -q "register_haf_indexes_before_index_phase" "$stage/scripts/install_app.sh"; then
+    echo "scripts/install_app.sh calls register_haf_indexes_before_index_phase in an unexpected form: update .aidev/shape-apply.sh" >&2
+    exit 1
+fi
+for f in db/order_stats_rollups.sql db/withdraw_delayed_vests.sql; do
+    echo "-- this table is registered in the HAF context the shape restores without rows (.aidev/shape-apply.sh)" \
+        > "$stage/submodules/btracker/$f"
+done
 # The balance tracker's backend/shared/nai_types.sql checks its NAI constants against
 # asset_table, which btracker_app.sql seeds and the shape restores empty: keep the
 # seed. (The copy's heaps are restored from the shape after the install, so the rows
@@ -73,6 +91,18 @@ sed -n '/INSERT INTO asset_table/,/;/p' submodules/btracker/db/btracker_app.sql 
     | sed 's/;[[:space:]]*$/ ON CONFLICT DO NOTHING;/' >> "$stage/submodules/btracker/db/btracker_app.sql"
 if ! grep -q "INSERT INTO asset_table" "$stage/submodules/btracker/db/btracker_app.sql"; then
     echo "submodules/btracker/db/btracker_app.sql no longer seeds asset_table: update .aidev/shape-apply.sh" >&2
+    exit 1
+fi
+# retry_history_tables_freeze, which btracker_app.sql defines after the shape's
+# capture and the balance tracker's install_app.sh then grants EXECUTE on: keep its
+# definition (plpgsql, its body is not checked here).
+{
+    echo "SET ROLE btracker_owner;"
+    sed -n '/^CREATE OR REPLACE FUNCTION retry_history_tables_freeze(/,/^\$\$;/p' submodules/btracker/db/btracker_app.sql
+    echo "RESET ROLE;"
+} >> "$stage/submodules/btracker/db/btracker_app.sql"
+if ! grep -q "^CREATE OR REPLACE FUNCTION retry_history_tables_freeze(" "$stage/submodules/btracker/db/btracker_app.sql"; then
+    echo "submodules/btracker/db/btracker_app.sql no longer defines retry_history_tables_freeze: update .aidev/shape-apply.sh" >&2
     exit 1
 fi
 # The tables hafbe_app.sql adds after the shape was captured are not in the shape:
