@@ -136,7 +136,35 @@ get_submodule_git_dir() {
   fi
 }
 
+# btracker's install_app.sh writes BTRACKER_GIT_HASH into its version table. A
+# btracker tree without git metadata (an exported tree, or a mount without
+# .git/modules) would report "unspecified", but the superproject's gitlink still
+# names the commit it pins. An already-set BTRACKER_GIT_HASH is kept.
+export_btracker_git_hash() {
+  local btracker_dir=$1
+  if [[ -n "${BTRACKER_GIT_HASH:-}" || -e "$(get_submodule_git_dir btracker "$btracker_dir")" ]]; then
+    return
+  fi
+  if [[ ! -e "$HAFBE_DIR/.git" ]] || ! command -v git >/dev/null 2>&1; then
+    return
+  fi
+  local gitlink mode type hash
+  if ! gitlink=$(git -C "$HAFBE_DIR" ls-tree HEAD submodules/btracker); then
+    echo "WARNING: could not read the submodules/btracker gitlink; btracker's version stays unspecified" >&2
+    return
+  fi
+  read -r mode type hash _ <<< "$gitlink"
+  if [[ "$mode" != "160000" || "$type" != "commit" || ! "$hash" =~ ^[0-9a-f]{40,64}$ ]]; then
+    echo "WARNING: HEAD has no submodules/btracker gitlink; btracker's version stays unspecified" >&2
+    return
+  fi
+  echo "Taking BTRACKER_GIT_HASH=$hash from the superproject's gitlink"
+  export BTRACKER_GIT_HASH="$hash"
+}
+
 setup_apps() {
+  export_btracker_git_hash "$HAFBE_DIR/submodules/btracker"
+
   # Stage 1: Generate version SQL for all modules
   echo "Generating version SQL for all modules..."
   "$HAFBE_DIR/submodules/btracker/scripts/generate_version_sql.sh"   "$HAFBE_DIR/submodules/btracker" "$(get_submodule_git_dir btracker "$HAFBE_DIR/submodules/btracker")"

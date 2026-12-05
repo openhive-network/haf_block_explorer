@@ -104,6 +104,8 @@ HAFBE uses these PostgreSQL schema prefixes:
 | `scripts/process_blocks.sh` | Process blockchain blocks | To sync data |
 | `scripts/uninstall_app.sh` | Remove app from DB | Clean reinstall |
 
+When `submodules/btracker` has no git dir but the superproject does, `install_app.sh` exports `BTRACKER_GIT_HASH` from the superproject's gitlink (`git ls-tree HEAD submodules/btracker`) so `hafbe_bal.version` names the pinned commit. A preset `BTRACKER_GIT_HASH` wins; with no git at all btracker writes its `unspecified` fallback. reptracker has no such variable.
+
 ## Key Files Reference
 
 | File | Purpose |
