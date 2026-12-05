@@ -19,19 +19,8 @@ SET ROLE hafbe_owner;
 /*
  * count_ops_in_range: (block_num, op_type_id, op_count) for a block range.
  *
- * During MASSIVE sync the integrated balance-tracker sub-app has already copied this
- * exact range of operations into the session temp table _btracker_ops_batch
- * (btracker_prefetch_operations runs earlier in the same
- * hafbe_app.log_and_process_blocks iteration and same backend). Aggregating that temp
- * table instead of re-scanning operations_view measured 3.3x faster (1004ms -> 302ms
- * per 10k-block batch at block ~57M).
- *
- * The temp table is btracker's private detail, so treat it strictly as a cache: use it
- * only if it exists AND all of its rows fall inside [_from, _to] (a leftover table from
- * an earlier range fails the min/max guard because block ranges only move forward).
- * Anything else -- LIVE single-block processing where no prefetch ran, a stale table,
- * standalone deployments -- falls back to the operations_view scan, which is the
- * previous behavior verbatim.
+ * Scans operations_view itself. The balance tracker's _btracker_ops_batch is not a
+ * usable cache here: it holds only the operation types the balance tracker reads.
  */
 CREATE OR REPLACE FUNCTION hafbe_app.count_ops_in_range(_from INT, _to INT)
 RETURNS TABLE(block_num INT, op_type_id SMALLINT, op_count BIGINT)
@@ -40,21 +29,7 @@ ROWS 60000
 SET jit = OFF
 SET enable_bitmapscan = OFF
 AS $$
-DECLARE
-  __min INT;
-  __max INT;
 BEGIN
-  IF to_regclass('pg_temp._btracker_ops_batch') IS NOT NULL THEN
-    SELECT min(b.block_num), max(b.block_num) INTO __min, __max FROM _btracker_ops_batch b;
-    IF __min >= _from AND __max <= _to THEN
-      RETURN QUERY
-      SELECT b.block_num, b.op_type_id, COUNT(*) AS op_count
-      FROM _btracker_ops_batch b
-      GROUP BY b.block_num, b.op_type_id;
-      RETURN;
-    END IF;
-  END IF;
-
   RETURN QUERY
   SELECT ov.block_num, ov.op_type_id, COUNT(*) AS op_count
   FROM hafbe_app.operations_view ov
@@ -83,9 +58,9 @@ BEGIN
    * ===================================================================================
    * WHY MATERIALIZED: feeds all three downstream sinks; we want one scan, not three.
    *
-   * count_ops_in_range delivers one pre-aggregated row per (block_num, op_type_id)
-   * (from the btracker prefetch table when available, see above), so blocks_view is
-   * joined against the ~60k aggregated rows rather than every operation row.
+   * count_ops_in_range delivers one pre-aggregated row per (block_num, op_type_id),
+   * so blocks_view is joined against the ~60k aggregated rows rather than every
+   * operation row.
    */
   WITH per_block AS MATERIALIZED (
     SELECT
