@@ -224,6 +224,17 @@ that `witness_votes_change_today_start()` equals `witness_votes_cache_window_sta
 `America/New_York`. Everything is rolled back; the role must be a member of `hafbe_owner` (it
 replaces that function inside the transaction).
 
+### Staged Operations Test
+`tests/staged_operations/run_test.sh` (CI job `regression-test`, as `haf_admin`; AIDEV's
+`regression` step as its `staged_operations` case) checks `hafbe_app.count_ops_in_range` against
+`operations_view` on the latest 1000 blocks hafbe_app processed: first with the installed HAF;
+then, when that HAF lacks `hive.app_attach_staged_operations` (hive/haf#561), against a double of
+it holding every operation of the range and the block on each side. A covered range must be
+attached once as `hafbe_app`, give the same counts, and change when an operation is taken out of
+the stage (it was read); a single block, a range the stage does not cover and a stage lacking an
+operation type must give the counts of `operations_view` without reading the stage. Everything is
+rolled back; the role must be able to create functions in schema `hive`.
+
 ### Performance Tests
 JMeter-based load testing to measure endpoint throughput and identify bottlenecks.
 

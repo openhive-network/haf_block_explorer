@@ -17,10 +17,45 @@ SET ROLE hafbe_owner;
  */
 
 /*
+ * haf_staged_operations: the relation over HAF's shared operation stage (hive/haf#561,
+ * hive.app_attach_staged_operations) holding the operations of _from.._to, to be read
+ * in the calling transaction only. NULL on a HAF without the stage, when the stage
+ * leaves out any operation type (every type is counted), and when it does not cover
+ * the range; the caller then scans operations_view.
+ */
+CREATE OR REPLACE FUNCTION hafbe_app.haf_staged_operations(_from INT, _to INT)
+RETURNS REGCLASS
+LANGUAGE plpgsql VOLATILE
+AS $$
+DECLARE
+  __covers_types BOOLEAN;
+  __stage REGCLASS;
+BEGIN
+  IF NOT EXISTS (
+    SELECT FROM pg_proc p
+    WHERE p.pronamespace = 'hive'::REGNAMESPACE AND p.proname = 'app_attach_staged_operations'
+  ) THEN
+    RETURN NULL;
+  END IF;
+
+  -- Dynamic SQL: these HAF functions may not exist when this function is created.
+  EXECUTE 'SELECT (SELECT array_agg(ot.id) FROM hafd.operation_types ot) <@ hive.operation_stage_op_types()'
+  INTO __covers_types;
+  IF __covers_types IS NOT TRUE THEN
+    RETURN NULL;
+  END IF;
+
+  EXECUTE 'SELECT hive.app_attach_staged_operations($1, $2, $3)'
+  INTO __stage USING 'hafbe_app', _from, _to;
+  RETURN __stage;
+END $$;
+
+/*
  * count_ops_in_range: (block_num, op_type_id, op_count) for a block range.
  *
- * Scans operations_view itself. The balance tracker's _btracker_ops_batch is not a
- * usable cache here: it holds only the operation types the balance tracker reads.
+ * A multi-block batch (massive sync) that HAF's operation stage covers is counted from
+ * the stage, which spares a second scan of the range's operations; any other range is
+ * counted from operations_view. Both give the same rows.
  */
 CREATE OR REPLACE FUNCTION hafbe_app.count_ops_in_range(_from INT, _to INT)
 RETURNS TABLE(block_num INT, op_type_id SMALLINT, op_count BIGINT)
@@ -29,7 +64,24 @@ ROWS 60000
 SET jit = OFF
 SET enable_bitmapscan = OFF
 AS $$
+DECLARE
+  __stage REGCLASS;
 BEGIN
+  IF _from < _to THEN
+    __stage := hafbe_app.haf_staged_operations(_from, _to);
+  END IF;
+
+  IF __stage IS NOT NULL THEN
+    -- The stage's chunks may hold blocks outside the range.
+    RETURN QUERY EXECUTE format(
+      'SELECT so.block_num::INT, so.op_type_id::SMALLINT, COUNT(*) AS op_count
+       FROM %s so
+       WHERE so.block_num BETWEEN $1 AND $2
+       GROUP BY so.block_num, so.op_type_id', __stage)
+    USING _from, _to;
+    RETURN;
+  END IF;
+
   RETURN QUERY
   SELECT ov.block_num, ov.op_type_id, COUNT(*) AS op_count
   FROM hafbe_app.operations_view ov
