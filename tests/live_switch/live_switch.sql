@@ -14,10 +14,11 @@
 --      finalize_massive_sync_restore_indexes() in the next, which leave the rollups backfilled and
 --      maintained, the indexes restored and both contexts non-forking; a further step and both
 --      balance tracker steps called again change no rollup row;
---   6. then, on a HAF with hive.app_create_rowid_index, prepare_live_switch_step() builds the
---      hive_rowid index of one registered table of hafbe_app or hafbe_bal per call, until every one
---      has a valid index, and then does nothing; on an older HAF it does nothing (set_forking builds
---      them).
+--   6. then, on a HAF with hive.app_create_rowid_index, prepare_live_switch_step() with a zero rowid
+--      budget builds the hive_rowid index of exactly one registered table of hafbe_app or hafbe_bal,
+--      the largest left; with an hour's budget it builds all the rest in one call, largest first
+--      (by size before the call), and then does nothing; on an older HAF it does nothing
+--      (set_forking builds them).
 -- Each step logs its duration. Skipped on a forking context. Everything is rolled back.
 
 \set ON_ERROR_STOP on
@@ -101,6 +102,29 @@ RETURNS INT LANGUAGE sql STABLE AS $f$
         AND i.indisvalid)
 $f$;
 
+-- the registered tables without a valid rowid index, with their size, largest first
+CREATE FUNCTION pg_temp.unindexed_tables()
+RETURNS TABLE (tbl TEXT, size BIGINT) LANGUAGE sql STABLE AS $f$
+  SELECT format('%I.%I', rt.origin_table_schema, rt.origin_table_name),
+    pg_total_relation_size(format('%I.%I', rt.origin_table_schema, rt.origin_table_name)::regclass)
+  FROM hafd.registered_tables rt
+  JOIN hafd.contexts c ON c.id = rt.context_id
+  WHERE c.name IN ('hafbe_app', 'hafbe_bal')
+    AND NOT EXISTS (
+      SELECT 1 FROM pg_index i
+      WHERE i.indexrelid = to_regclass(format('%I.%I',
+              rt.origin_table_schema, hive.get_rowid_index_name(rt.origin_table_schema, rt.origin_table_name)))
+        AND i.indisvalid)
+  ORDER BY 2 DESC
+$f$;
+
+CREATE FUNCTION pg_temp.rowid_index_oid(_tbl TEXT)
+RETURNS OID LANGUAGE sql STABLE AS $f$
+  SELECT to_regclass(format('%I.%I', n.nspname, hive.get_rowid_index_name(n.nspname, c.relname)))::OID
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE c.oid = _tbl::regclass
+$f$;
+
 CREATE FUNCTION pg_temp.rollup_counts()
 RETURNS TEXT LANGUAGE sql STABLE AS $f$
   SELECT format('balance day %s, balance month %s, saving day %s, saving month %s, backfill markers %s',
@@ -119,6 +143,10 @@ DECLARE
     to_regprocedure('hive.app_create_rowid_index(hafd.context_name, text, text)') IS NOT NULL;
   __unindexed INT;
   __rowid_steps INT := 0;
+  __before TEXT[];
+  __sizes  BIGINT[];
+  __built  TEXT[];
+  __built_sizes BIGINT[];
 BEGIN
   IF hive.app_is_forking('hafbe_app') THEN
     RETURN;
@@ -140,11 +168,11 @@ BEGIN
   END IF;
 
   LOOP
-    __step := hafbe_app.prepare_live_switch_step(__block, 'hafbe_bal');
-    EXIT WHEN __step IS NULL OR __step LIKE 'rowid index %' OR cardinality(__steps) > 4;
+    __step := hafbe_app.prepare_live_switch_step(__block, 'hafbe_bal', INTERVAL '0');
+    EXIT WHEN __step IS NULL OR __step LIKE 'rowid indexes:%' OR cardinality(__steps) > 4;
     __steps := __steps || __step;
   END LOOP;
-  IF __step LIKE 'rowid index %' THEN
+  IF __step LIKE 'rowid indexes:%' THEN
     __rowid_steps := 1;
     RAISE NOTICE 'first rowid index step: %', __step;
   END IF;
@@ -178,19 +206,52 @@ BEGIN
   IF NOT __can_build AND __rowid_steps <> 0 THEN
     RAISE EXCEPTION 'prepare_live_switch_step() built a rowid index on a HAF without hive.app_create_rowid_index';
   END IF;
-  LOOP
-    __step := hafbe_app.prepare_live_switch_step(__block, 'hafbe_bal');
-    EXIT WHEN __step IS NULL;
-    IF NOT __can_build OR __step NOT LIKE 'rowid index %' THEN
-      RAISE EXCEPTION 'prepare_live_switch_step() did % after all its steps were done', __step;
+  IF __can_build AND __unindexed > 0 THEN
+    SELECT array_agg(tbl ORDER BY size DESC), array_agg(size ORDER BY size DESC) INTO __before, __sizes
+    FROM pg_temp.unindexed_tables();
+    __step := hafbe_app.prepare_live_switch_step(__block, 'hafbe_bal', INTERVAL '0');
+    SELECT array_agg(b.tbl) INTO __built
+    FROM unnest(__before, __sizes) AS b(tbl, size)
+    WHERE b.tbl NOT IN (SELECT tbl FROM pg_temp.unindexed_tables());
+    IF __step IS DISTINCT FROM format('rowid indexes: 1 built, %s left', __unindexed - 1)
+       OR cardinality(__built) IS DISTINCT FROM 1 THEN
+      RAISE EXCEPTION 'prepare_live_switch_step() with a zero budget did % and built %, not one rowid index',
+        __step, __built;
     END IF;
-    IF pg_temp.tables_without_rowid_index() <> __unindexed - 1 THEN
-      RAISE EXCEPTION '% left % registered tables without a rowid index, not %',
-        __step, pg_temp.tables_without_rowid_index(), __unindexed - 1;
+    IF (SELECT b.size FROM unnest(__before, __sizes) AS b(tbl, size) WHERE b.tbl = __built[1]) <> __sizes[1] THEN
+      RAISE EXCEPTION 'prepare_live_switch_step() with a zero budget built % first, not the largest %',
+        __built[1], __before[1];
     END IF;
+    RAISE NOTICE '% (%)', __step, __built[1];
     __unindexed := __unindexed - 1;
     __rowid_steps := __rowid_steps + 1;
-  END LOOP;
+  END IF;
+
+  IF __can_build AND __unindexed > 0 THEN
+    SELECT array_agg(tbl ORDER BY size DESC), array_agg(size ORDER BY size DESC) INTO __before, __sizes
+    FROM pg_temp.unindexed_tables();
+    __step := hafbe_app.prepare_live_switch_step(__block, 'hafbe_bal', INTERVAL '1 hour');
+    IF __step IS DISTINCT FROM format('rowid indexes: %s built, 0 left', __unindexed) THEN
+      RAISE EXCEPTION 'prepare_live_switch_step() with an hour''s budget did %, not all % rowid indexes left',
+        __step, __unindexed;
+    END IF;
+    -- creation order: a later index gets a higher oid
+    SELECT array_agg(b.tbl ORDER BY pg_temp.rowid_index_oid(b.tbl)),
+      array_agg(b.size ORDER BY pg_temp.rowid_index_oid(b.tbl))
+    INTO __built, __built_sizes
+    FROM unnest(__before, __sizes) AS b(tbl, size);
+    IF EXISTS (SELECT 1 FROM generate_subscripts(__built_sizes, 1) i
+               WHERE i > 1 AND __built_sizes[i] > __built_sizes[i - 1]) THEN
+      RAISE EXCEPTION 'prepare_live_switch_step() built % with sizes %, not largest first', __built, __built_sizes;
+    END IF;
+    RAISE NOTICE '% in one call, largest first: %', __step, __built;
+    __rowid_steps := __rowid_steps + 1;
+  END IF;
+
+  __step := hafbe_app.prepare_live_switch_step(__block, 'hafbe_bal', INTERVAL '1 hour');
+  IF __step IS NOT NULL THEN
+    RAISE EXCEPTION 'prepare_live_switch_step() did % after all its steps were done', __step;
+  END IF;
   IF __can_build AND pg_temp.tables_without_rowid_index() <> 0 THEN
     RAISE EXCEPTION 'prepare_live_switch_step() stopped with % registered tables without a rowid index',
       pg_temp.tables_without_rowid_index();

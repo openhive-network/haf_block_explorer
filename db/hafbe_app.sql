@@ -1087,30 +1087,40 @@ END
 $$;
 
 /**
- * create_next_rowid_index()
- * -------------------------
- * Builds the hive_rowid index of one table registered in the given contexts
- * that has no valid one yet, through hive.app_create_rowid_index(), in the
- * caller's transaction. hive.app_context_set_forking() otherwise builds all of
- * them in the first LIVE transaction; it skips the ones built here.
+ * create_rowid_indexes()
+ * ----------------------
+ * Builds the hive_rowid indexes of the tables registered in the given contexts
+ * that have no valid one yet, through hive.app_create_rowid_index(), in the
+ * caller's transaction: largest table first (pg_total_relation_size when the
+ * call starts), until _budget has passed since the call started, at least one.
+ * hive.app_context_set_forking() otherwise builds all of them in the first LIVE
+ * transaction; it skips the ones built here. Logs each index built with its
+ * duration and then how many are left.
  *
  * Does nothing on a HAF without hive.app_create_rowid_index (set_forking then
  * builds them all, as before) or with the lite schema (registered tables have
  * no hive_rowid there). Skips the contexts whose owner the caller cannot act as.
  *
- * @param _contexts  Names of the contexts whose registered tables to index
- * @returns 'rowid index <schema>.<table>' for the index built, NULL when none was
- *          left to build or the HAF cannot build them ahead
+ * @param _contexts    Names of the contexts whose registered tables to index
+ * @param _last_block  Last block of the massive range just processed, for the log
+ * @param _budget      Time after which no further index is started
+ * @returns 'rowid indexes: <built> built, <left> left', NULL when none was left
+ *          to build or the HAF cannot build them ahead
  */
-CREATE OR REPLACE FUNCTION hafbe_app.create_next_rowid_index(_contexts TEXT[])
+DROP FUNCTION IF EXISTS hafbe_app.create_next_rowid_index(TEXT[]);
+CREATE OR REPLACE FUNCTION hafbe_app.create_rowid_indexes(_contexts TEXT[], _last_block INT, _budget INTERVAL)
 RETURNS TEXT
 LANGUAGE plpgsql VOLATILE
 AS
 $$
 DECLARE
-  __context TEXT;
-  __schema  TEXT;
-  __table   TEXT;
+  __start_ts TIMESTAMPTZ := clock_timestamp();
+  __index_ts TIMESTAMPTZ;
+  __contexts TEXT[];
+  __schemas  TEXT[];
+  __tables   TEXT[];
+  __left     INT;
+  __built    INT := 0;
 BEGIN
   IF to_regprocedure('hive.app_create_rowid_index(hafd.context_name, text, text)') IS NULL THEN
     RETURN NULL;
@@ -1120,29 +1130,47 @@ BEGIN
     RETURN NULL;
   END IF;
 
-  SELECT c.name, rt.origin_table_schema, rt.origin_table_name
-  INTO __context, __schema, __table
-  FROM hafd.registered_tables rt
-  JOIN hafd.contexts c ON c.id = rt.context_id
-  WHERE c.name::TEXT = ANY(_contexts)
-    -- hive.app_create_rowid_index() raises for any other context
-    AND hive.can_impersonate(current_user, c.owner)
-    AND NOT EXISTS (
-      SELECT 1
-      FROM pg_index i
-      WHERE i.indexrelid = to_regclass(format('%I.%I',
-              rt.origin_table_schema, hive.get_rowid_index_name(rt.origin_table_schema, rt.origin_table_name)))
-        AND i.indisvalid
-    )
-  ORDER BY rt.id
-  LIMIT 1;
+  SELECT
+    array_agg(t.context ORDER BY t.size DESC, t.id),
+    array_agg(t.schema ORDER BY t.size DESC, t.id),
+    array_agg(t.name ORDER BY t.size DESC, t.id)
+  INTO __contexts, __schemas, __tables
+  FROM (
+    SELECT c.name::TEXT AS context, rt.origin_table_schema::TEXT AS schema, rt.origin_table_name::TEXT AS name, rt.id,
+      pg_total_relation_size(format('%I.%I', rt.origin_table_schema, rt.origin_table_name)::regclass) AS size
+    FROM hafd.registered_tables rt
+    JOIN hafd.contexts c ON c.id = rt.context_id
+    WHERE c.name::TEXT = ANY(_contexts)
+      -- hive.app_create_rowid_index() raises for any other context
+      AND hive.can_impersonate(current_user, c.owner)
+      AND NOT EXISTS (
+        SELECT 1
+        FROM pg_index i
+        WHERE i.indexrelid = to_regclass(format('%I.%I',
+                rt.origin_table_schema, hive.get_rowid_index_name(rt.origin_table_schema, rt.origin_table_name)))
+          AND i.indisvalid
+      )
+  ) t;
 
-  IF __table IS NULL THEN
+  __left := COALESCE(cardinality(__tables), 0);
+  IF __left = 0 THEN
     RETURN NULL;
   END IF;
 
-  PERFORM hive.app_create_rowid_index(__context::hafd.context_name, __schema, __table);
-  RETURN format('rowid index %s.%s', __schema, __table);
+  LOOP
+    __built := __built + 1;
+    __left := __left - 1;
+    __index_ts := clock_timestamp();
+    PERFORM hive.app_create_rowid_index(__contexts[__built]::hafd.context_name, __schemas[__built], __tables[__built]);
+    RAISE NOTICE '[LIVE SWITCH] rowid index %.% at block % before LIVE: % s',
+      __schemas[__built], __tables[__built], _last_block,
+      ROUND(EXTRACT(epoch FROM clock_timestamp() - __index_ts), 3);
+    EXIT WHEN __left = 0 OR clock_timestamp() - __start_ts >= _budget;
+  END LOOP;
+
+  RAISE NOTICE '[LIVE SWITCH] rowid indexes at block % before LIVE: % built in % s, % left',
+    _last_block, __built, ROUND(EXTRACT(epoch FROM clock_timestamp() - __start_ts), 3), __left;
+  RETURN format('rowid indexes: %s built, %s left', __built, __left);
 END
 $$;
 
@@ -1163,9 +1191,10 @@ $$;
  *    current
  * 4. the balance tracker's finalize_massive_sync_restore_indexes(): its index
  *    restore; done once its isIndexesCreated(). The context stays non-forking.
- * 5. create_next_rowid_index(): the hive_rowid index of one registered table of
- *    hafbe_app or the balance tracker per call, which
- *    hive.app_context_set_forking() then finds built
+ * 5. create_rowid_indexes(): the hive_rowid indexes of the registered tables of
+ *    hafbe_app and the balance tracker, largest first, until _rowid_budget is
+ *    spent (at least one per call), which hive.app_context_set_forking() then
+ *    finds built; it logs them itself
  * Steps 3 and 4 need a balance tracker that has
  * finalize_massive_sync_restore_indexes (looked up dynamically); an older one
  * leaves them to the first LIVE block. They are SECURITY DEFINER, executable by
@@ -1175,9 +1204,11 @@ $$;
  *
  * @param _last_block        Last block of the massive range just processed
  * @param _context_btracker  The embedded balance tracker's context (its schema)
+ * @param _rowid_budget      Time after which step 5 starts no further index
  * @returns The step done, NULL when none was left
  */
-CREATE OR REPLACE FUNCTION hafbe_app.prepare_live_switch_step(_last_block INT, _context_btracker hive.context_name)
+DROP FUNCTION IF EXISTS hafbe_app.prepare_live_switch_step(INT, hive.context_name);
+CREATE OR REPLACE FUNCTION hafbe_app.prepare_live_switch_step(_last_block INT, _context_btracker hive.context_name, _rowid_budget INTERVAL)
 RETURNS TEXT
 LANGUAGE plpgsql VOLATILE
 AS
@@ -1208,10 +1239,7 @@ BEGIN
       END IF;
     END IF;
     IF __step IS NULL THEN
-      __step := hafbe_app.create_next_rowid_index(ARRAY['hafbe_app', _context_btracker]);
-      IF __step IS NULL THEN
-        RETURN NULL;
-      END IF;
+      RETURN hafbe_app.create_rowid_indexes(ARRAY['hafbe_app', _context_btracker], _last_block, _rowid_budget);
     END IF;
   END IF;
 
@@ -1248,13 +1276,16 @@ $$
 DECLARE
   -- about 3.5 days of blocks: about ten 10000-block iterations before LIVE
   __distance CONSTANT INT := 100000;
+  -- rowid indexes started per iteration once the other steps are done; the
+  -- 50+ registered tables then fit in the iterations left before LIVE
+  __rowid_budget CONSTANT INTERVAL := '60 seconds';
 BEGIN
   IF COALESCE(hive.get_estimated_hive_head_block() - _last_block > __distance, TRUE)
      OR NOT hive.is_instance_ready() THEN
     RETURN;
   END IF;
 
-  PERFORM hafbe_app.prepare_live_switch_step(_last_block, _context_btracker);
+  PERFORM hafbe_app.prepare_live_switch_step(_last_block, _context_btracker, __rowid_budget);
 END
 $$;
 
