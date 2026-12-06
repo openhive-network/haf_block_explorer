@@ -906,7 +906,8 @@ BEGIN
     -- tables for the rewrite. Catch-ups are short and autovacuum covers them;
     -- the full rewrite only pays for itself over the genesis replay
     -- (balance_tracker#64 for the same pattern on a 69 GB table).
-    -- isIndexesCreated() is false exactly until the first LIVE iteration.
+    -- isIndexesCreated() is false until prepare_live_switch() in the last
+    -- massive iterations, or the first LIVE iteration.
     IF NOT hafbe_app.isIndexesCreated() THEN
       PERFORM hive.app_request_table_vacuum('hafbe_app', 'current_witness_votes', interval '30 minutes');
       PERFORM hive.app_request_table_vacuum('hafbe_app', 'current_witnesses', interval '30 minutes');
@@ -917,6 +918,9 @@ BEGIN
 
     RETURN;
   END IF;
+  -- Normally done by prepare_live_switch() in the last massive iterations; the
+  -- caches are then filled by single_processing() below, whose first
+  -- process_witness_votes_cache(_block) is a full recompute.
   IF NOT hafbe_app.isIndexesCreated() THEN
     PERFORM hafbe_app.create_hafbe_indexes();
     -- First entry into LIVE: seed all cache tables so API endpoints that
@@ -1057,18 +1061,99 @@ END
 $$;
 
 /**
+ * log_live_switch_step()
+ * ----------------------
+ * Logs a step of the first LIVE block with its duration, for
+ * log_and_process_blocks().
+ *
+ * @param _log    Log only when TRUE (the first LIVE block)
+ * @param _step   Step name
+ * @param _since  When the step started
+ * @returns       Now, the start of the next step
+ */
+CREATE OR REPLACE FUNCTION hafbe_app.log_live_switch_step(_log BOOLEAN, _step TEXT, _since TIMESTAMPTZ)
+RETURNS TIMESTAMPTZ
+LANGUAGE plpgsql VOLATILE
+AS
+$$
+DECLARE
+  __now TIMESTAMPTZ := clock_timestamp();
+BEGIN
+  IF _log THEN
+    RAISE NOTICE '[LIVE SWITCH] %: % s', _step, ROUND(EXTRACT(epoch FROM __now - _since), 3);
+  END IF;
+  RETURN __now;
+END
+$$;
+
+/**
+ * prepare_live_switch()
+ * ---------------------
+ * Does the one-time work that ends the massive sync, which the first LIVE block
+ * would otherwise do in its one transaction, in the last massive iterations
+ * instead: one step per iteration, each committed by its iteration. A long
+ * first LIVE transaction delays going live and holds back the xmin horizon of
+ * the whole database for its duration.
+ *
+ * Steps, in order, each skipped once done:
+ * 1. fill_account_ops_count_ahead(_last_block): process_account_ops_count() then
+ *    adds every later range, massive or LIVE, to the filled table
+ * 2. create_hafbe_indexes(): the later massive iterations maintain them, and
+ *    process_blocks() skips its own call on the first LIVE block
+ *
+ * Starts only within __distance blocks of the estimated chain head and once HAF
+ * is ready (hived's replay over, core indexes restored, so step 1 does not wait
+ * for them inside the iteration). A short sync, or one that reaches LIVE before
+ * the steps are done, leaves the rest to the first LIVE block as before.
+ *
+ * @param _last_block  Last block of the massive range just processed
+ */
+CREATE OR REPLACE FUNCTION hafbe_app.prepare_live_switch(_last_block INT)
+RETURNS VOID
+LANGUAGE plpgsql VOLATILE
+AS
+$$
+DECLARE
+  -- about 3.5 days of blocks: about ten 10000-block iterations before LIVE
+  __distance CONSTANT INT := 100000;
+  __start_ts TIMESTAMPTZ := clock_timestamp();
+BEGIN
+  IF COALESCE(hive.get_estimated_hive_head_block() - _last_block > __distance, TRUE)
+     OR NOT hive.is_instance_ready() THEN
+    RETURN;
+  END IF;
+
+  IF NOT hafbe_app.account_ops_count_filled() THEN
+    PERFORM hafbe_app.fill_account_ops_count_ahead(_last_block);
+    RAISE NOTICE '[LIVE SWITCH] fill_account_ops_count_ahead up to block % before LIVE: % s',
+      _last_block, ROUND(EXTRACT(epoch FROM clock_timestamp() - __start_ts), 3);
+    RETURN;
+  END IF;
+
+  IF NOT hafbe_app.isIndexesCreated() THEN
+    PERFORM hafbe_app.create_hafbe_indexes();
+    RAISE NOTICE '[LIVE SWITCH] create_hafbe_indexes at block % before LIVE: % s',
+      _last_block, ROUND(EXTRACT(epoch FROM clock_timestamp() - __start_ts), 3);
+  END IF;
+END
+$$;
+
+/**
  * log_and_process_blocks()
  * ------------------------
  * High-level orchestrator that coordinates multi-component processing.
  * Manages both Balance Tracker and HAF Block Explorer processing with timing.
  *
  * Execution sequence:
- * 1. Log block range or block number (based on stage)
+ * 1. Log block range or block number (based on stage); on the first LIVE
+ *    block, the end of the massive sync and the switch to forking, each step
+ *    logged with its duration ([LIVE SWITCH] NOTICEs)
  * 2. Call btracker_process_blocks() (Balance Tracker) - measure time
  * 3. Call hafbe_app.process_blocks() (HAF Block Explorer) - measure time
  * 4. Call hive.app_state_providers_update() (HAF core state) - measure time
  * 5. Insert timing metrics into sync_time_logs
- * 6. Update app_status with reporting timestamps
+ * 6. In massive sync, prepare_live_switch()
+ * 7. Update app_status with reporting timestamps
  *
  * @param _context_hafbe    HAF context name for hafbe
  * @param _context_btracker HAF context name for balance tracker
@@ -1087,10 +1172,17 @@ DECLARE
   __start_ts TIMESTAMPTZ;
   __end_ts   TIMESTAMPTZ;
   _time      JSONB = '{}'::JSONB;
+  __massive  BOOLEAN := hive.get_current_stage_name(_context_hafbe) = 'MASSIVE_PROCESSING';
+  -- only the first LIVE block finds the context not forking yet
+  __first_live BOOLEAN := NOT __massive AND NOT hive.app_is_forking(_context_hafbe);
+  __step_ts  TIMESTAMPTZ := clock_timestamp();
 BEGIN
-  IF hive.get_current_stage_name(_context_hafbe) = 'MASSIVE_PROCESSING' THEN
+  IF __massive THEN
     RAISE NOTICE '[MASSIVE] Attempting to process a block range: <%, %>', _block_range.first_block, _block_range.last_block;
   ELSE
+    IF __first_live THEN
+      RAISE NOTICE '[LIVE SWITCH] first LIVE block %: ending the massive sync', _block_range.first_block;
+    END IF;
     -- Transition both contexts to forking together on first LIVE block.
     -- This MUST happen here (not in individual processors) because
     -- set_forking reattaches contexts at irreversible_block. If only one
@@ -1104,6 +1196,7 @@ BEGIN
     -- hafd.account_operations, and must not hold locks of the writes below while
     -- hived re-attaches the constraints of its tables.
     PERFORM hafbe_app.finalize_account_ops_count(_block_range.first_block - 1);
+    __step_ts := hafbe_app.log_live_switch_step(__first_live, 'finalize_account_ops_count', __step_ts);
     --
     -- Then let the balance tracker do the part of its
     -- massive-sync finalization that bulk-writes registered tables (it backfills
@@ -1120,32 +1213,42 @@ BEGIN
     IF to_regproc('finalize_massive_sync_before_forking') IS NOT NULL THEN
       EXECUTE format('SELECT finalize_massive_sync_before_forking(%L)', _context_btracker);
     END IF;
-    -- After those bulk writes, once: only the first LIVE block finds the
-    -- context not forking yet.
-    IF NOT hive.app_is_forking(_context_hafbe) THEN
+    __step_ts := hafbe_app.log_live_switch_step(__first_live, 'finalize_massive_sync_before_forking (balance tracker)', __step_ts);
+    -- After those bulk writes, once.
+    IF __first_live THEN
       PERFORM hafbe_app.request_tables_freeze();
     END IF;
+    __step_ts := hafbe_app.log_live_switch_step(__first_live, 'request_tables_freeze', __step_ts);
+    -- HAF builds a hive_rowid index on every registered table of both contexts
     PERFORM hive.app_context_set_forking(ARRAY[_context_hafbe, _context_btracker]);
+    __step_ts := hafbe_app.log_live_switch_step(__first_live, 'hive.app_context_set_forking', __step_ts);
     RAISE DEBUG '[SINGLE]  Attempting to process block: <%>', _block_range.first_block;
   END IF;
 
   SELECT hafbe_backend.get_sync_time(_time, 'time_on_start') INTO _time;
   PERFORM btracker_process_blocks(_context_btracker, _block_range, false);
   SELECT hafbe_backend.get_sync_time(_time, 'btracker') INTO _time;
+  __step_ts := hafbe_app.log_live_switch_step(__first_live, 'btracker_process_blocks', __step_ts);
 
   SELECT hafbe_backend.get_sync_time(_time, 'time_on_start') INTO _time;
   PERFORM hafbe_app.process_blocks(_context_hafbe, _block_range, false);
   SELECT hafbe_backend.get_sync_time(_time, 'hafbe') INTO _time;
+  __step_ts := hafbe_app.log_live_switch_step(__first_live, 'hafbe_app.process_blocks', __step_ts);
 
   SELECT hafbe_backend.get_sync_time(_time, 'time_on_start') INTO _time;
   PERFORM hive.app_state_providers_update(_block_range.first_block, _block_range.last_block, _context_hafbe);
   SELECT hafbe_backend.get_sync_time(_time, 'state_provider') INTO _time;
+  __step_ts := hafbe_app.log_live_switch_step(__first_live, 'hive.app_state_providers_update', __step_ts);
 
   INSERT INTO hafbe_app.sync_time_logs (block_num, time_json) VALUES (_block_range.first_block, _time);
 
+  IF __massive THEN
+    PERFORM hafbe_app.prepare_live_switch(_block_range.last_block);
+  END IF;
+
   -- per-range timing: a batch summary in massive sync, one line per block at
   -- head - the driver's periodic summary covers the latter, so DEBUG there
-  IF hive.get_current_stage_name(_context_hafbe) = 'MASSIVE_PROCESSING' THEN
+  IF __massive THEN
     RAISE NOTICE 'Processed blocks in % seconds',
     ROUND(EXTRACT(epoch FROM (SELECT clock_timestamp() - last_reported_at FROM hafbe_app.app_status LIMIT 1)), 3);
     RAISE NOTICE 'Block processing running for % minutes',
@@ -1489,8 +1592,8 @@ BEGIN
   PERFORM hafbe_app.register_haf_indexes();
 
   -- For a database whose massive sync is finished from outside the main loop
-  -- (CI's sync job): log_and_process_blocks() does it on the first LIVE block,
-  -- after which the context is forking and this is a no-op.
+  -- (CI's sync job): prepare_live_switch() or the first LIVE block does it
+  -- otherwise, after which this is a no-op.
   PERFORM hafbe_app.finalize_account_ops_count(hive.app_get_current_block_num('hafbe_app'));
   IF NOT hive.app_is_forking('hafbe_app') THEN
     PERFORM hafbe_app.request_tables_freeze();

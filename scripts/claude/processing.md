@@ -69,9 +69,10 @@ request (`VACUUM (FREEZE, ANALYZE)`, run by hived after the transaction commits)
 for every table the massive sync writes except the `current_*` tables (VACUUM
 FULLed during the sync) and the LIVE-only caches. `log_and_process_blocks()`
 calls it on the first LIVE block, after `finalize_account_ops_count()` and the
-balance tracker's finalization; `create_hafbe_indexes()` calls it for a sync
-finished outside the main loop (CI). Both only while the context is not forking
-yet, i.e. once. On a HAF without request kinds (before haf#360) it skips with a
+balance tracker's finalization; `create_hafbe_indexes()` calls it too, for a sync
+finished outside the main loop (CI) and from `prepare_live_switch()` (the second
+request then finds most pages all-frozen). Both only while the context is not
+forking yet. On a HAF without request kinds (before haf#360) it skips with a
 NOTICE.
 
 The insert-only and insert-mostly tables (`block_operations`, the `*_history`
@@ -106,22 +107,50 @@ policy nothing changes.
   index on operation bodies. Account names are resolved through `accounts_view`
   (`hafd.accounts` indexes: still `defer` on HAF develop 78c84a95; haf#381 moves
   them to `keep`, hafbe does not wait for them).
-- **`hafd.account_operations`** is read only by `finalize_account_ops_count()`, at
-  the first LIVE block (and from `create_hafbe_indexes()`). It calls
+- **`hafd.account_operations`** is read only by `finalize_account_ops_count()`, in
+  `prepare_live_switch()` (only once `hive.is_instance_ready()`) or at the first
+  LIVE block (and from `create_hafbe_indexes()`). It calls
   `hive.wait_for_core_indexes(<group>, 'hafd.account_operations', NULL, '6 hours')`
   first: hived rebuilds that table with `CLUSTER` when the replay ends.
   `log_and_process_blocks()` calls it first in that transaction, before the
   balance tracker's finalization writes anything.
-  `process_account_ops_count()` does nothing until the context is forking, and
-  reads `operations_view` by block range when it does.
+  `process_account_ops_count()` does nothing until the context is forking or
+  `fill_account_ops_count_ahead()` filled the table, and reads `operations_view`
+  by block range after it.
 - **The massive sync cannot end early**: the stage comes from
   `hive.app_next_iteration`, which compares the context's block with
   `hive.get_estimated_hive_head_block()` (the real chain head), not with hived's
   irreversible head, so the group stays in `MASSIVE_PROCESSING` while hived
-  replays. Everything that ends the massive sync (`create_hafbe_indexes()`, the
-  account_ops_count fill, the balance tracker's finalization, the switch to
-  forking) runs on the first LIVE iteration.
+  replays. Everything that ends the massive sync runs near the chain head, once
+  HAF is ready: see "Switch to LIVE" below.
 - **Test**: `tests/early_block_processing/run_test.sh` (see `tests.md`).
+
+### Switch to LIVE
+
+The work that ends the massive sync is split so that no transaction runs long:
+a long one delays going live and holds back the xmin horizon of the whole
+database (32 min and more on mainnet).
+
+- **Last massive iterations**: `log_and_process_blocks()` calls
+  `prepare_live_switch(last_block)` after each massive range. Once the range ends
+  within 100,000 blocks of `hive.get_estimated_hive_head_block()` and
+  `hive.is_instance_ready()`, it does one step per iteration, each committed with
+  it: `fill_account_ops_count_ahead(last_block)`, then `create_hafbe_indexes()`. The
+  later massive ranges keep both current (`process_account_ops_count()` adds them,
+  the indexes are maintained). A sync that reaches LIVE first leaves the rest to the
+  first LIVE block.
+- **First LIVE block** (the context not forking yet), in one transaction:
+  `finalize_account_ops_count()` (no-op when done), the balance tracker's
+  `finalize_massive_sync_before_forking()`, `request_tables_freeze()`,
+  `hive.app_context_set_forking()` (HAF builds a `hive_rowid` index on every
+  registered table of both contexts, with a plain `CREATE INDEX`), then
+  `btracker_process_blocks()` (the balance tracker restores its indexes there),
+  `process_blocks()` (`create_hafbe_indexes()` when not done) and the state
+  providers. Each step logs a `[LIVE SWITCH] <step>: <seconds> s` NOTICE; the
+  steps of `prepare_live_switch()` log the same prefix.
+- What remains in the first LIVE block is HAF's and the balance tracker's: neither
+  `hive.create_rowid_index()` (no `IF NOT EXISTS`) nor the balance tracker's
+  finalization (its done-marker is transaction-local) can be run ahead from here.
 
 ### HAF table indexes (`hafd.operations`, `hafd.blocks`)
 
@@ -210,7 +239,7 @@ HAFBE delegates some processing to integrated submodules:
 - **Called via**: `btracker_process_blocks()` in `log_and_process_blocks()`
 - **Purpose**: Account balances (HIVE, HBD, VESTS, savings, delegations)
 - **Schema**: `hafbe_bal`
-- **Finalization**: on the first LIVE block `log_and_process_blocks()` calls
+- **Finalization**: on the first LIVE block (see "Switch to LIVE") `log_and_process_blocks()` calls
   btracker's `finalize_massive_sync_before_forking()` before switching both
   contexts to forking. Besides backfilling the rollups, it sets the history
   tables back to LOGGED and queues one `'freeze'` vacuum request

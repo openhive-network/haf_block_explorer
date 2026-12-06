@@ -236,6 +236,18 @@ the stage (it was read); a single block, a range the stage does not cover and a 
 operation type must give the counts of `operations_view` without reading the stage. Everything is
 rolled back; the role must be able to create functions in schema `hive`.
 
+### Live Switch Test
+`tests/live_switch/run_test.sh` (CI job `regression-test`, as `haf_admin`; AIDEV's `regression`
+step as its `live_switch` case) runs, on the synced context before it goes LIVE (skipped once it
+is forking), the account_ops_count part of the work `hafbe_app.prepare_live_switch()` moves out
+of the first LIVE block: with the table emptied, `prepare_live_switch()` must do nothing far from
+the chain head and `process_account_ops_count()` nothing before the fill; a
+`fill_account_ops_count_ahead()` 10000 blocks before the context's block plus `process_account_ops_count()` over the rest must equal a fill at
+the context's block for every account, and a second `finalize_account_ops_count()` must change
+nothing. It logs each step's duration. Everything is rolled back; the role must be a member of
+`hafbe_owner`. The switch itself (`hive.app_context_set_forking`) needs a HAF at the chain head and
+is not run here: its steps' durations are the `[LIVE SWITCH]` NOTICEs of the block processor.
+
 ### Performance Tests
 JMeter-based load testing to measure endpoint throughput and identify bottlenecks.
 
