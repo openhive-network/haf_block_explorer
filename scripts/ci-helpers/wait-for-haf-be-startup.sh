@@ -77,6 +77,111 @@ function wait_for_condition() {
     done
 }
 
+# get_comment_operations and get_comment_permlinks refuse to run without these.
+COMMENT_SEARCH_INDEXES="'hive_operations_comment_search_permlink', 'hive_operations_comment_search_permlink_parent_author', 'hive_operations_comment_search_permlink_author'"
+
+# Prints the comment search indexes that are not yet usable, each with its
+# registration status; nothing when all are built and valid.
+function comment_search_indexes_missing() {
+    psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on --quiet --tuples-only --no-align --command="
+        SELECT coalesce(string_agg(n.name || ' (' || coalesce(ic.status::TEXT, 'not registered')
+                 || CASE WHEN i.indexrelid IS NULL THEN ', no index' WHEN NOT i.indisvalid THEN ', invalid index' ELSE '' END
+                 || ')', ', ' ORDER BY n.name), '')
+        FROM unnest(ARRAY[${COMMENT_SEARCH_INDEXES}]) AS n(name)
+        LEFT JOIN hafd.indexes_constraints ic ON ic.table_name = 'hafd.operations' AND ic.index_constraint_name = n.name
+        LEFT JOIN pg_class c ON c.relname = n.name AND c.relnamespace = 'hafd'::regnamespace
+        LEFT JOIN pg_index i ON i.indexrelid = c.oid
+        WHERE NOT (ic.status IS NOT DISTINCT FROM 'created' AND coalesce(i.indisvalid, FALSE));"
+}
+
+function operations_index_build_in_progress() {
+    psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on --quiet --tuples-only --no-align --command="
+        SELECT EXISTS (SELECT 1 FROM pg_stat_progress_create_index WHERE relid = 'hafd.operations'::regclass)::INT;"
+}
+
+# Builds the comment search indexes nobody is building with their registered
+# commands, as hive.app_restore_indexes does. A row hived left 'creating' (it
+# stopped mid CREATE INDEX CONCURRENTLY) may have left an invalid index behind,
+# which the command's IF NOT EXISTS would keep: that one is rebuilt with REINDEX.
+function build_comment_search_indexes() {
+    psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on --command="
+        DO \$\$
+        DECLARE
+          __r RECORD;
+        BEGIN
+          FOR __r IN
+            SELECT ic.index_constraint_name, ic.command, c.oid IS NOT NULL AS index_exists
+            FROM hafd.indexes_constraints ic
+            LEFT JOIN pg_class c ON c.relname = ic.index_constraint_name AND c.relnamespace = 'hafd'::regnamespace
+            LEFT JOIN pg_index i ON i.indexrelid = c.oid
+            WHERE ic.table_name = 'hafd.operations' AND ic.index_constraint_name IN (${COMMENT_SEARCH_INDEXES})
+              AND NOT (ic.status = 'created' AND coalesce(i.indisvalid, FALSE))
+          LOOP
+            UPDATE hafd.indexes_constraints SET status = 'creating'
+            WHERE table_name = 'hafd.operations' AND index_constraint_name = __r.index_constraint_name;
+            IF __r.index_exists THEN
+              RAISE NOTICE 'Rebuilding invalid index hafd.%', __r.index_constraint_name;
+              EXECUTE format('REINDEX INDEX hafd.%I', __r.index_constraint_name);
+            ELSE
+              RAISE NOTICE 'Building index: %', __r.command;
+              EXECUTE __r.command;
+            END IF;
+            UPDATE hafd.indexes_constraints SET status = 'created'
+            WHERE table_name = 'hafd.operations' AND index_constraint_name = __r.index_constraint_name;
+          END LOOP;
+        END
+        \$\$;"
+}
+
+# hived's poller builds the comment search indexes registered by
+# create_hafbe_indexes() with CREATE INDEX CONCURRENTLY, which
+# hive.app_restore_indexes skips once the poller has claimed them. Waits for that
+# build while one runs on hafd.operations; when none has run for two polls
+# (hived deferring them, or stopped), builds them directly. Fails naming the
+# indexes still missing after the timeout.
+function ensure_comment_search_indexes() {
+    local timeout_minutes="$1"
+    local end_time=$((SECONDS + timeout_minutes * 60))
+    local idle_polls=0
+    local missing
+    while true; do
+        if ! missing=$(comment_search_indexes_missing); then
+            echo "ERROR: could not query the comment search indexes"
+            print_diagnostics
+            exit 1
+        fi
+        [[ -z "$missing" ]] && break
+        if [[ "$missing" == *"not registered"* ]]; then
+            echo "ERROR: comment search indexes not registered by hafbe_app.create_hafbe_indexes(): $missing"
+            print_diagnostics
+            exit 1
+        fi
+        if [[ $SECONDS -ge $end_time ]]; then
+            echo "ERROR: comment search indexes not created after ${timeout_minutes} minutes: $missing"
+            print_diagnostics
+            exit 1
+        fi
+        if [[ "$(operations_index_build_in_progress)" == 1 ]]; then
+            idle_polls=0
+            echo "Waiting for the index build in progress on hafd.operations; not created yet: $missing"
+        elif (( ++idle_polls < 2 )); then
+            echo "No index build in progress on hafd.operations; not created yet: $missing"
+        else
+            echo "No index build in progress on hafd.operations: building the comment search indexes directly: $missing"
+            if ! build_comment_search_indexes; then
+                echo "ERROR: could not build the comment search indexes: $missing"
+                print_diagnostics
+                exit 1
+            fi
+            # Rechecked at once; one still unusable (hived started a concurrent
+            # build meanwhile) is waited for again until the timeout.
+            idle_polls=0
+            continue
+        fi
+        sleep 20
+    done
+}
+
 SCRIPTPATH="$( cd -- "$(dirname "$0")" >/dev/null 2>&1 ; pwd -P )"
 TARGET_BLOCK=""
 
@@ -134,8 +239,8 @@ echo "Block processing is finished."
 
 # Step 2: Create HAFBE indexes if not already created
 # create_hafbe_indexes() handles hafbe_app table indexes AND registers HAF table
-# indexes. In CI there's no hived poll_and_create_indexes() thread, so we must
-# also explicitly restore the registered HAF indexes.
+# indexes. hived's poll_and_create_indexes() may not get to them before the
+# cache is saved, so we also explicitly restore the registered HAF indexes.
 echo "Step 2: Creating HAFBE application indexes..."
 psql "$POSTGRES_ACCESS" --command="SELECT hafbe_app.create_hafbe_indexes();"
 echo "HAFBE application indexes created."
@@ -144,20 +249,25 @@ echo "Step 3: Creating registered HAF table indexes..."
 psql "$POSTGRES_ACCESS" --command="SELECT hive.app_restore_indexes('hafbe_app');"
 echo "HAF table indexes created."
 
-# Step 4: Verify all registered indexes are created
-echo "Step 4: Verifying all registered indexes..."
+# Step 4: The comment endpoints' indexes, which hived may still be building
+echo "Step 4: Ensuring the comment search indexes..."
+ensure_comment_search_indexes 60
+echo "Comment search indexes are created."
+
+# Step 5: Verify all registered indexes are created
+echo "Step 5: Verifying all registered indexes..."
 wait_for_condition \
     "SELECT hive.check_if_registered_indexes_created('hafbe_app')::INT;" \
     "Waiting for registered indexes to be created..." \
     60
 echo "All registered indexes are created."
 
-# Step 5: Flush WAL to disk after heavy operations
+# Step 6: Flush WAL to disk after heavy operations
 # finalize_massive_sync() converts UNLOGGED tables to LOGGED (full table WAL write)
 # + index restoration generates massive WAL. Without this checkpoint, the shutdown
 # template's CHECKPOINT can fail (overloaded checkpointer), causing non-clean shutdown
 # and corrupted pgdata in cache.
-echo "Step 5: Running CHECKPOINT to flush WAL from index creation..."
+echo "Step 6: Running CHECKPOINT to flush WAL from index creation..."
 psql "$POSTGRES_ACCESS" --command="CHECKPOINT;"
 echo "CHECKPOINT complete."
 
