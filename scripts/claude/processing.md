@@ -140,7 +140,11 @@ database (32 min and more on mainnet).
   balance tracker's `finalize_massive_sync_before_forking()` (rollup backfill and
   history key-order rewrite; done once its `period_rollups_maintained()`), then its
   `finalize_massive_sync_restore_indexes()` (done once its `isIndexesCreated()`; the
-  context stays non-forking). The later massive ranges keep all of it current
+  context stays non-forking), then `create_next_rowid_index()`: the `hive_rowid`
+  index of one registered table of `hafbe_app` or the balance tracker context per
+  iteration, through HAF's `hive.app_create_rowid_index()`, until every one has a
+  valid index (`hive.get_rowid_index_name()`, `pg_index.indisvalid`). The later
+  massive ranges keep all of it current
   (`process_account_ops_count()` adds them, the indexes are maintained, the balance
   tracker upserts its rollups per batch). The balance tracker steps are looked up
   in `<btracker context>.` with `to_regproc`: a balance tracker without
@@ -148,18 +152,23 @@ database (32 min and more on mainnet).
   They are `SECURITY DEFINER`, executable by `btracker_owner`, of which
   `hafbe_owner` is a member. Their locks would send a range processed later in the
   same transaction to the balance tracker's serial path; none is, as they run after
-  the iteration's range. A sync that reaches LIVE first leaves the rest to the first LIVE block.
+  the iteration's range. The rowid index step is looked up with `to_regprocedure`:
+  a HAF without `hive.app_create_rowid_index` (hive/haf#625), or the lite schema,
+  leaves the indexes to `hive.app_context_set_forking()`. It skips contexts whose
+  owner the caller (`hafbe_owner`, a member of `btracker_owner`) cannot act as.
+  A sync that reaches LIVE first leaves the rest to the first LIVE block.
 - **First LIVE block** (the context not forking yet), in one transaction:
   `finalize_account_ops_count()` (no-op when done), the balance tracker's
   `finalize_massive_sync_before_forking()`, `request_tables_freeze()`,
-  `hive.app_context_set_forking()` (HAF builds a `hive_rowid` index on every
-  registered table of both contexts, with a plain `CREATE INDEX`), then
+  `hive.app_context_set_forking()` (HAF builds the `hive_rowid` index of every
+  registered table of both contexts that has no valid one yet; on an older HAF,
+  all of them, with a plain `CREATE INDEX`), then
   `btracker_process_blocks()` (the balance tracker restores its indexes there),
   `process_blocks()` (`create_hafbe_indexes()` when not done) and the state
   providers. Each step logs a `[LIVE SWITCH] <step>: <seconds> s` NOTICE; the
   steps of `prepare_live_switch()` log the same prefix.
-- What remains in the first LIVE block is HAF's: `hive.create_rowid_index()` (no
-  `IF NOT EXISTS`) cannot be run ahead from here. After the balance tracker steps,
+- After the rowid index steps, `hive.app_context_set_forking()` only checks that
+  each index exists. After the balance tracker steps,
   its `finalize_massive_sync_before_forking()` and the `finalize_massive_sync()` in
   `btracker_process_blocks()` only check their markers (the latter still switches
   the context to forking, already done by then).
