@@ -209,6 +209,15 @@ reads them (see the bullets above), so their presence during the massive sync do
 not change its plans. An install that lands while `hive.restore_indexes` is already
 past `hafd.operations` leaves them to the poller.
 
+A freshly synced test database must have them before the comment patterns run:
+CI's `wait-for-haf-be-startup.sh` (step 4), after `create_hafbe_indexes()` and
+`hive.app_restore_indexes('hafbe_app')`, waits while an index build runs on
+`hafd.operations` (hived's poller) and, when none has run for two 20-second polls,
+builds the ones still missing with their registered commands (`REINDEX` for an
+invalid one an interrupted concurrent build left), failing after 60 minutes with
+their names and statuses. `.aidev/run-checks.sh`'s `sync` step fails naming any that
+`app_restore_indexes` did not build (no hived polls its clone).
+
 ## Processing Functions Inventory
 
 All processing functions are in `db/process_*.sql` files.

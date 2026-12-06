@@ -409,7 +409,7 @@ await_processor() {
 }
 
 sync_apps() {
-    local head t0=$SECONDS rep l2 hafbe
+    local head t0=$SECONDS rep l2 hafbe missing
     head="$(psql "$HAFBE_TEST_DB_URL" -Atc "select hive.app_get_irreversible_block()")" || return 1
     echo "shared HAF irreversible head: $head, target: $SYNC_TARGET"
     [ "$head" -ge "$SYNC_TARGET" ] || { echo "the shared HAF is not replayed to $SYNC_TARGET"; return 1; }
@@ -437,6 +437,15 @@ sync_apps() {
         -c "SELECT hafbe_app.process_witness_votes_change_by_cause()" || return 1
     [ "$(psql "$HAFBE_TEST_DB_URL" -Atc "select hive.check_if_registered_indexes_created('hafbe_app')")" = t ] \
         || { echo "hafbe's registered HAF indexes are not created"; return 1; }
+    # No hived polls the clone, so the comment endpoints' indexes, registered only by
+    # create_hafbe_indexes(), exist only if app_restore_indexes built them above.
+    missing="$(psql "$HAFBE_TEST_DB_URL" -v ON_ERROR_STOP=on -Atc "
+        select coalesce(string_agg(n.name, ', '), '')
+        from unnest(array['hive_operations_comment_search_permlink', 'hive_operations_comment_search_permlink_parent_author',
+                          'hive_operations_comment_search_permlink_author']) as n(name)
+        where not exists (select 1 from pg_index i join pg_class c on c.oid = i.indexrelid
+                          where c.relname = n.name and c.relnamespace = 'hafd'::regnamespace and i.indisvalid)")" || return 1
+    [ -z "$missing" ] || { echo "the comment search indexes are not created: $missing"; return 1; }
     psql "$HAFBE_TEST_DB_URL" -c "select name, current_block_num from hafd.contexts order by name"
     echo "sync complete in $((SECONDS - t0))s"
 }
