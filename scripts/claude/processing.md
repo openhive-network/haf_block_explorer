@@ -140,10 +140,13 @@ database (32 min and more on mainnet).
   balance tracker's `finalize_massive_sync_before_forking()` (rollup backfill and
   history key-order rewrite; done once its `period_rollups_maintained()`), then its
   `finalize_massive_sync_restore_indexes()` (done once its `isIndexesCreated()`; the
-  context stays non-forking), then `create_next_rowid_index()`: the `hive_rowid`
-  index of one registered table of `hafbe_app` or the balance tracker context per
-  iteration, through HAF's `hive.app_create_rowid_index()`, until every one has a
-  valid index (`hive.get_rowid_index_name()`, `pg_index.indisvalid`). The later
+  context stays non-forking), then `create_rowid_indexes()`: the `hive_rowid`
+  indexes of the registered tables of `hafbe_app` and the balance tracker context,
+  largest first (`pg_total_relation_size`), through HAF's
+  `hive.app_create_rowid_index()`, as many per iteration as start within
+  `__rowid_budget` (60 s, beside `__distance` in `prepare_live_switch()`; at least
+  one), until every one has a valid index (`hive.get_rowid_index_name()`,
+  `pg_index.indisvalid`). It logs each index and then how many are left. The later
   massive ranges keep all of it current
   (`process_account_ops_count()` adds them, the indexes are maintained, the balance
   tracker upserts its rollups per batch). The balance tracker steps are looked up

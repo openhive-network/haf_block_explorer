@@ -250,9 +250,10 @@ nothing. Then, with the balance tracker's `hafbe_bal` put back as its massive sy
 `finalize_massive_sync_before_forking()` and then its `finalize_massive_sync_restore_indexes()`,
 one per call, leaving the rollups backfilled, the indexes restored and both contexts non-forking,
 and both balance tracker steps called again must change no rollup row. Then, on a HAF with
-`hive.app_create_rowid_index`, each further step must build the `hive_rowid` index of one more
-registered table of `hafbe_app` or `hafbe_bal` until every one has a valid index, then do
-nothing, both contexts still non-forking; on an older HAF it must do nothing. It logs each
+`hive.app_create_rowid_index`, a step with a zero rowid budget must build the `hive_rowid` index
+of exactly one registered table of `hafbe_app` or `hafbe_bal`, the largest left, and a step with
+an hour's budget all the rest in one call, largest first (sizes before the call, creation order by
+index oid), then a further step nothing, both contexts still non-forking; on an older HAF it must do nothing. It logs each
 step's duration. Everything is rolled back; the role must be a member of
 `hafbe_owner` (which is a member of `btracker_owner`). The switch itself (`hive.app_context_set_forking`) needs a HAF at the chain head and
 is not run here: its steps' durations are the `[LIVE SWITCH]` NOTICEs of the block processor.
