@@ -1087,28 +1087,90 @@ END
 $$;
 
 /**
- * prepare_live_switch()
- * ---------------------
- * Does the one-time work that ends the massive sync, which the first LIVE block
- * would otherwise do in its one transaction, in the last massive iterations
- * instead: one step per iteration, each committed by its iteration. A long
- * first LIVE transaction delays going live and holds back the xmin horizon of
- * the whole database for its duration.
+ * prepare_live_switch_step()
+ * --------------------------
+ * Does the next step of the work that ends the massive sync (see
+ * prepare_live_switch()), logging its duration, or nothing once all are done.
  *
  * Steps, in order, each skipped once done:
  * 1. fill_account_ops_count_ahead(_last_block): process_account_ops_count() then
  *    adds every later range, massive or LIVE, to the filled table
  * 2. create_hafbe_indexes(): the later massive iterations maintain them, and
  *    process_blocks() skips its own call on the first LIVE block
+ * 3. the balance tracker's finalize_massive_sync_before_forking(): its rollup
+ *    backfill and history key-order rewrite; done once
+ *    period_rollups_maintained(), after which its massive batches keep the rollups
+ *    current
+ * 4. the balance tracker's finalize_massive_sync_restore_indexes(): its index
+ *    restore; done once its isIndexesCreated(). The context stays non-forking.
+ * Steps 3 and 4 need a balance tracker that has
+ * finalize_massive_sync_restore_indexes (looked up dynamically); an older one
+ * leaves them to the first LIVE block. They are SECURITY DEFINER, executable by
+ * btracker_owner, of which hafbe_owner is a member.
+ *
+ * @param _last_block        Last block of the massive range just processed
+ * @param _context_btracker  The embedded balance tracker's context (its schema)
+ * @returns The step done, NULL when none was left
+ */
+CREATE OR REPLACE FUNCTION hafbe_app.prepare_live_switch_step(_last_block INT, _context_btracker hive.context_name)
+RETURNS TEXT
+LANGUAGE plpgsql VOLATILE
+AS
+$$
+DECLARE
+  __start_ts TIMESTAMPTZ := clock_timestamp();
+  __step TEXT;
+  __done BOOLEAN;
+BEGIN
+  IF NOT hafbe_app.account_ops_count_filled() THEN
+    PERFORM hafbe_app.fill_account_ops_count_ahead(_last_block);
+    __step := 'fill_account_ops_count_ahead';
+  ELSIF NOT hafbe_app.isIndexesCreated() THEN
+    PERFORM hafbe_app.create_hafbe_indexes();
+    __step := 'create_hafbe_indexes';
+  ELSIF to_regproc(format('%I.finalize_massive_sync_restore_indexes', _context_btracker)) IS NULL THEN
+    RETURN NULL;
+  ELSE
+    EXECUTE format('SELECT %I.period_rollups_maintained()', _context_btracker) INTO __done;
+    IF NOT __done THEN
+      EXECUTE format('SELECT %I.finalize_massive_sync_before_forking(%L)', _context_btracker, _context_btracker);
+      __step := 'finalize_massive_sync_before_forking (balance tracker)';
+    ELSE
+      EXECUTE format('SELECT %I.isIndexesCreated()', _context_btracker) INTO __done;
+      IF __done THEN
+        RETURN NULL;
+      END IF;
+      EXECUTE format('SELECT %I.finalize_massive_sync_restore_indexes(%L)', _context_btracker, _context_btracker);
+      __step := 'finalize_massive_sync_restore_indexes (balance tracker)';
+    END IF;
+  END IF;
+
+  RAISE NOTICE '[LIVE SWITCH] % at block % before LIVE: % s',
+    __step, _last_block, ROUND(EXTRACT(epoch FROM clock_timestamp() - __start_ts), 3);
+  RETURN __step;
+END
+$$;
+
+/**
+ * prepare_live_switch()
+ * ---------------------
+ * Does the one-time work that ends the massive sync, which the first LIVE block
+ * would otherwise do in its one transaction, in the last massive iterations
+ * instead: one step per iteration (prepare_live_switch_step()), each committed by
+ * its iteration. A long first LIVE transaction delays going live and holds back
+ * the xmin horizon of the whole database for its duration.
  *
  * Starts only within __distance blocks of the estimated chain head and once HAF
- * is ready (hived's replay over, core indexes restored, so step 1 does not wait
- * for them inside the iteration). A short sync, or one that reaches LIVE before
- * the steps are done, leaves the rest to the first LIVE block as before.
+ * is ready (hived's replay over, core indexes restored, so the account_ops_count
+ * fill does not wait for them inside the iteration). A short sync, or one that
+ * reaches LIVE before the steps are done, leaves the rest to the first LIVE block
+ * as before.
  *
- * @param _last_block  Last block of the massive range just processed
+ * @param _last_block        Last block of the massive range just processed
+ * @param _context_btracker  The embedded balance tracker's context (its schema)
  */
-CREATE OR REPLACE FUNCTION hafbe_app.prepare_live_switch(_last_block INT)
+DROP FUNCTION IF EXISTS hafbe_app.prepare_live_switch(INT);
+CREATE OR REPLACE FUNCTION hafbe_app.prepare_live_switch(_last_block INT, _context_btracker hive.context_name)
 RETURNS VOID
 LANGUAGE plpgsql VOLATILE
 AS
@@ -1116,25 +1178,13 @@ $$
 DECLARE
   -- about 3.5 days of blocks: about ten 10000-block iterations before LIVE
   __distance CONSTANT INT := 100000;
-  __start_ts TIMESTAMPTZ := clock_timestamp();
 BEGIN
   IF COALESCE(hive.get_estimated_hive_head_block() - _last_block > __distance, TRUE)
      OR NOT hive.is_instance_ready() THEN
     RETURN;
   END IF;
 
-  IF NOT hafbe_app.account_ops_count_filled() THEN
-    PERFORM hafbe_app.fill_account_ops_count_ahead(_last_block);
-    RAISE NOTICE '[LIVE SWITCH] fill_account_ops_count_ahead up to block % before LIVE: % s',
-      _last_block, ROUND(EXTRACT(epoch FROM clock_timestamp() - __start_ts), 3);
-    RETURN;
-  END IF;
-
-  IF NOT hafbe_app.isIndexesCreated() THEN
-    PERFORM hafbe_app.create_hafbe_indexes();
-    RAISE NOTICE '[LIVE SWITCH] create_hafbe_indexes at block % before LIVE: % s',
-      _last_block, ROUND(EXTRACT(epoch FROM clock_timestamp() - __start_ts), 3);
-  END IF;
+  PERFORM hafbe_app.prepare_live_switch_step(_last_block, _context_btracker);
 END
 $$;
 
@@ -1152,7 +1202,8 @@ $$;
  * 3. Call hafbe_app.process_blocks() (HAF Block Explorer) - measure time
  * 4. Call hive.app_state_providers_update() (HAF core state) - measure time
  * 5. Insert timing metrics into sync_time_logs
- * 6. In massive sync, prepare_live_switch()
+ * 6. In massive sync, prepare_live_switch() (hafbe's and the balance tracker's
+ *    end-of-sync steps, one per iteration near the head)
  * 7. Update app_status with reporting timestamps
  *
  * @param _context_hafbe    HAF context name for hafbe
@@ -1207,7 +1258,9 @@ BEGIN
     -- per-block cleanup scans in full: 0.4-1.1 s lost on every later block
     -- (haf#346). Left to itself the balance tracker would only get to it inside
     -- btracker_process_blocks() below, i.e. too late. The function is a no-op
-    -- once finalized, so calling it on every LIVE block costs one index lookup.
+    -- once done, so calling it on every LIVE block costs one index lookup; a
+    -- sync that ran prepare_live_switch()'s balance tracker steps leaves it, and
+    -- the index restore in btracker_process_blocks() below, nothing to do.
     -- Looked up dynamically so this keeps working against an older balance
     -- tracker that does not have it yet.
     IF to_regproc('finalize_massive_sync_before_forking') IS NOT NULL THEN
@@ -1243,7 +1296,7 @@ BEGIN
   INSERT INTO hafbe_app.sync_time_logs (block_num, time_json) VALUES (_block_range.first_block, _time);
 
   IF __massive THEN
-    PERFORM hafbe_app.prepare_live_switch(_block_range.last_block);
+    PERFORM hafbe_app.prepare_live_switch(_block_range.last_block, _context_btracker);
   END IF;
 
   -- per-range timing: a batch summary in massive sync, one line per block at

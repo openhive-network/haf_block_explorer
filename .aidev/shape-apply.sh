@@ -93,18 +93,21 @@ if ! grep -q "INSERT INTO asset_table" "$stage/submodules/btracker/db/btracker_a
     echo "submodules/btracker/db/btracker_app.sql no longer seeds asset_table: update .aidev/shape-apply.sh" >&2
     exit 1
 fi
-# retry_history_tables_freeze, which btracker_app.sql defines after the shape's
-# capture and the balance tracker's install_app.sh then grants EXECUTE on: keep its
-# definition (plpgsql, its body is not checked here).
-{
-    echo "SET ROLE btracker_owner;"
-    sed -n '/^CREATE OR REPLACE FUNCTION retry_history_tables_freeze(/,/^\$\$;/p' submodules/btracker/db/btracker_app.sql
-    echo "RESET ROLE;"
-} >> "$stage/submodules/btracker/db/btracker_app.sql"
-if ! grep -q "^CREATE OR REPLACE FUNCTION retry_history_tables_freeze(" "$stage/submodules/btracker/db/btracker_app.sql"; then
-    echo "submodules/btracker/db/btracker_app.sql no longer defines retry_history_tables_freeze: update .aidev/shape-apply.sh" >&2
-    exit 1
-fi
+# retry_history_tables_freeze and finalize_massive_sync_restore_indexes, which
+# btracker_app.sql defines after the shape's capture and the balance tracker's
+# install_app.sh then grants EXECUTE on: keep their definitions (plpgsql, their
+# bodies are not checked here).
+for fn in retry_history_tables_freeze finalize_massive_sync_restore_indexes; do
+    {
+        echo "SET ROLE btracker_owner;"
+        sed -n "/^CREATE OR REPLACE FUNCTION $fn(/,/^\\\$\\\$;/p" submodules/btracker/db/btracker_app.sql
+        echo "RESET ROLE;"
+    } >> "$stage/submodules/btracker/db/btracker_app.sql"
+    if ! grep -q "^CREATE OR REPLACE FUNCTION $fn(" "$stage/submodules/btracker/db/btracker_app.sql"; then
+        echo "submodules/btracker/db/btracker_app.sql no longer defines $fn: update .aidev/shape-apply.sh" >&2
+        exit 1
+    fi
+done
 # The tables hafbe_app.sql adds after the shape was captured are not in the shape:
 # create them (empty, without statistics) so the functions that read them can run.
 {
