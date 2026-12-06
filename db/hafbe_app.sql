@@ -1087,6 +1087,66 @@ END
 $$;
 
 /**
+ * create_next_rowid_index()
+ * -------------------------
+ * Builds the hive_rowid index of one table registered in the given contexts
+ * that has no valid one yet, through hive.app_create_rowid_index(), in the
+ * caller's transaction. hive.app_context_set_forking() otherwise builds all of
+ * them in the first LIVE transaction; it skips the ones built here.
+ *
+ * Does nothing on a HAF without hive.app_create_rowid_index (set_forking then
+ * builds them all, as before) or with the lite schema (registered tables have
+ * no hive_rowid there). Skips the contexts whose owner the caller cannot act as.
+ *
+ * @param _contexts  Names of the contexts whose registered tables to index
+ * @returns 'rowid index <schema>.<table>' for the index built, NULL when none was
+ *          left to build or the HAF cannot build them ahead
+ */
+CREATE OR REPLACE FUNCTION hafbe_app.create_next_rowid_index(_contexts TEXT[])
+RETURNS TEXT
+LANGUAGE plpgsql VOLATILE
+AS
+$$
+DECLARE
+  __context TEXT;
+  __schema  TEXT;
+  __table   TEXT;
+BEGIN
+  IF to_regprocedure('hive.app_create_rowid_index(hafd.context_name, text, text)') IS NULL THEN
+    RETURN NULL;
+  END IF;
+  -- not in the condition above: an older HAF may not have it
+  IF hive.is_lite_schema() THEN
+    RETURN NULL;
+  END IF;
+
+  SELECT c.name, rt.origin_table_schema, rt.origin_table_name
+  INTO __context, __schema, __table
+  FROM hafd.registered_tables rt
+  JOIN hafd.contexts c ON c.id = rt.context_id
+  WHERE c.name::TEXT = ANY(_contexts)
+    -- hive.app_create_rowid_index() raises for any other context
+    AND hive.can_impersonate(current_user, c.owner)
+    AND NOT EXISTS (
+      SELECT 1
+      FROM pg_index i
+      WHERE i.indexrelid = to_regclass(format('%I.%I',
+              rt.origin_table_schema, hive.get_rowid_index_name(rt.origin_table_schema, rt.origin_table_name)))
+        AND i.indisvalid
+    )
+  ORDER BY rt.id
+  LIMIT 1;
+
+  IF __table IS NULL THEN
+    RETURN NULL;
+  END IF;
+
+  PERFORM hive.app_create_rowid_index(__context::hafd.context_name, __schema, __table);
+  RETURN format('rowid index %s.%s', __schema, __table);
+END
+$$;
+
+/**
  * prepare_live_switch_step()
  * --------------------------
  * Does the next step of the work that ends the massive sync (see
@@ -1103,10 +1163,15 @@ $$;
  *    current
  * 4. the balance tracker's finalize_massive_sync_restore_indexes(): its index
  *    restore; done once its isIndexesCreated(). The context stays non-forking.
+ * 5. create_next_rowid_index(): the hive_rowid index of one registered table of
+ *    hafbe_app or the balance tracker per call, which
+ *    hive.app_context_set_forking() then finds built
  * Steps 3 and 4 need a balance tracker that has
  * finalize_massive_sync_restore_indexes (looked up dynamically); an older one
  * leaves them to the first LIVE block. They are SECURITY DEFINER, executable by
- * btracker_owner, of which hafbe_owner is a member.
+ * btracker_owner, of which hafbe_owner is a member. Step 5 needs a HAF with
+ * hive.app_create_rowid_index; an older one leaves the indexes to
+ * hive.app_context_set_forking().
  *
  * @param _last_block        Last block of the massive range just processed
  * @param _context_btracker  The embedded balance tracker's context (its schema)
@@ -1128,20 +1193,25 @@ BEGIN
   ELSIF NOT hafbe_app.isIndexesCreated() THEN
     PERFORM hafbe_app.create_hafbe_indexes();
     __step := 'create_hafbe_indexes';
-  ELSIF to_regproc(format('%I.finalize_massive_sync_restore_indexes', _context_btracker)) IS NULL THEN
-    RETURN NULL;
   ELSE
-    EXECUTE format('SELECT %I.period_rollups_maintained()', _context_btracker) INTO __done;
-    IF NOT __done THEN
-      EXECUTE format('SELECT %I.finalize_massive_sync_before_forking(%L)', _context_btracker, _context_btracker);
-      __step := 'finalize_massive_sync_before_forking (balance tracker)';
-    ELSE
-      EXECUTE format('SELECT %I.isIndexesCreated()', _context_btracker) INTO __done;
-      IF __done THEN
+    IF to_regproc(format('%I.finalize_massive_sync_restore_indexes', _context_btracker)) IS NOT NULL THEN
+      EXECUTE format('SELECT %I.period_rollups_maintained()', _context_btracker) INTO __done;
+      IF NOT __done THEN
+        EXECUTE format('SELECT %I.finalize_massive_sync_before_forking(%L)', _context_btracker, _context_btracker);
+        __step := 'finalize_massive_sync_before_forking (balance tracker)';
+      ELSE
+        EXECUTE format('SELECT %I.isIndexesCreated()', _context_btracker) INTO __done;
+        IF NOT __done THEN
+          EXECUTE format('SELECT %I.finalize_massive_sync_restore_indexes(%L)', _context_btracker, _context_btracker);
+          __step := 'finalize_massive_sync_restore_indexes (balance tracker)';
+        END IF;
+      END IF;
+    END IF;
+    IF __step IS NULL THEN
+      __step := hafbe_app.create_next_rowid_index(ARRAY['hafbe_app', _context_btracker]);
+      IF __step IS NULL THEN
         RETURN NULL;
       END IF;
-      EXECUTE format('SELECT %I.finalize_massive_sync_restore_indexes(%L)', _context_btracker, _context_btracker);
-      __step := 'finalize_massive_sync_restore_indexes (balance tracker)';
     END IF;
   END IF;
 
@@ -1272,7 +1342,8 @@ BEGIN
       PERFORM hafbe_app.request_tables_freeze();
     END IF;
     __step_ts := hafbe_app.log_live_switch_step(__first_live, 'request_tables_freeze', __step_ts);
-    -- HAF builds a hive_rowid index on every registered table of both contexts
+    -- HAF builds the hive_rowid index of every registered table of both contexts
+    -- that prepare_live_switch() did not build ahead
     PERFORM hive.app_context_set_forking(ARRAY[_context_hafbe, _context_btracker]);
     __step_ts := hafbe_app.log_live_switch_step(__first_live, 'hive.app_context_set_forking', __step_ts);
     RAISE DEBUG '[SINGLE]  Attempting to process block: <%>', _block_range.first_block;

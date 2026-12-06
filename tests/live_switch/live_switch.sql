@@ -12,8 +12,12 @@
 --      dropped through HAF, rollups empty and not backfilled), prepare_live_switch_step() does its
 --      finalize_massive_sync_before_forking() in one call and its
 --      finalize_massive_sync_restore_indexes() in the next, which leave the rollups backfilled and
---      maintained, the indexes restored and both contexts non-forking, and then nothing; a further
---      step and both balance tracker steps called again change no rollup row.
+--      maintained, the indexes restored and both contexts non-forking; a further step and both
+--      balance tracker steps called again change no rollup row;
+--   6. then, on a HAF with hive.app_create_rowid_index, prepare_live_switch_step() builds the
+--      hive_rowid index of one registered table of hafbe_app or hafbe_bal per call, until every one
+--      has a valid index, and then does nothing; on an older HAF it does nothing (set_forking builds
+--      them).
 -- Each step logs its duration. Skipped on a forking context. Everything is rolled back.
 
 \set ON_ERROR_STOP on
@@ -84,6 +88,19 @@ BEGIN
 END
 $$;
 
+CREATE FUNCTION pg_temp.tables_without_rowid_index()
+RETURNS INT LANGUAGE sql STABLE AS $f$
+  SELECT count(*)::INT
+  FROM hafd.registered_tables rt
+  JOIN hafd.contexts c ON c.id = rt.context_id
+  WHERE c.name IN ('hafbe_app', 'hafbe_bal')
+    AND NOT EXISTS (
+      SELECT 1 FROM pg_index i
+      WHERE i.indexrelid = to_regclass(format('%I.%I',
+              rt.origin_table_schema, hive.get_rowid_index_name(rt.origin_table_schema, rt.origin_table_name)))
+        AND i.indisvalid)
+$f$;
+
 CREATE FUNCTION pg_temp.rollup_counts()
 RETURNS TEXT LANGUAGE sql STABLE AS $f$
   SELECT format('balance day %s, balance month %s, saving day %s, saving month %s, backfill markers %s',
@@ -98,6 +115,10 @@ DECLARE
   __steps TEXT[] := '{}';
   __step  TEXT;
   __counts TEXT;
+  __can_build CONSTANT BOOLEAN :=
+    to_regprocedure('hive.app_create_rowid_index(hafd.context_name, text, text)') IS NOT NULL;
+  __unindexed INT;
+  __rowid_steps INT := 0;
 BEGIN
   IF hive.app_is_forking('hafbe_app') THEN
     RETURN;
@@ -120,9 +141,13 @@ BEGIN
 
   LOOP
     __step := hafbe_app.prepare_live_switch_step(__block, 'hafbe_bal');
-    EXIT WHEN __step IS NULL OR cardinality(__steps) > 4;
+    EXIT WHEN __step IS NULL OR __step LIKE 'rowid index %' OR cardinality(__steps) > 4;
     __steps := __steps || __step;
   END LOOP;
+  IF __step LIKE 'rowid index %' THEN
+    __rowid_steps := 1;
+    RAISE NOTICE 'first rowid index step: %', __step;
+  END IF;
   -- the sync leaves hafbe's own steps done, though the indexes may be left to here
   IF array_remove(__steps, 'create_hafbe_indexes') IS DISTINCT FROM ARRAY[
        'finalize_massive_sync_before_forking (balance tracker)',
@@ -141,14 +166,39 @@ BEGIN
   __counts := pg_temp.rollup_counts();
   RAISE NOTICE 'balance tracker steps done: %', __counts;
 
-  IF hafbe_app.prepare_live_switch_step(__block, 'hafbe_bal') IS NOT NULL THEN
-    RAISE EXCEPTION 'prepare_live_switch_step() did a step after all were done';
-  END IF;
   PERFORM hafbe_bal.finalize_massive_sync_before_forking('hafbe_bal');
   PERFORM hafbe_bal.finalize_massive_sync_restore_indexes('hafbe_bal');
   IF pg_temp.rollup_counts() <> __counts THEN
     RAISE EXCEPTION 'the balance tracker steps called again changed the rollups: % then %', __counts, pg_temp.rollup_counts();
   END IF;
+
+  __unindexed := pg_temp.tables_without_rowid_index();
+  RAISE NOTICE 'hive.app_create_rowid_index %, % registered tables without a rowid index after % rowid step(s)',
+    CASE WHEN __can_build THEN 'present' ELSE 'absent' END, __unindexed, __rowid_steps;
+  IF NOT __can_build AND __rowid_steps <> 0 THEN
+    RAISE EXCEPTION 'prepare_live_switch_step() built a rowid index on a HAF without hive.app_create_rowid_index';
+  END IF;
+  LOOP
+    __step := hafbe_app.prepare_live_switch_step(__block, 'hafbe_bal');
+    EXIT WHEN __step IS NULL;
+    IF NOT __can_build OR __step NOT LIKE 'rowid index %' THEN
+      RAISE EXCEPTION 'prepare_live_switch_step() did % after all its steps were done', __step;
+    END IF;
+    IF pg_temp.tables_without_rowid_index() <> __unindexed - 1 THEN
+      RAISE EXCEPTION '% left % registered tables without a rowid index, not %',
+        __step, pg_temp.tables_without_rowid_index(), __unindexed - 1;
+    END IF;
+    __unindexed := __unindexed - 1;
+    __rowid_steps := __rowid_steps + 1;
+  END LOOP;
+  IF __can_build AND pg_temp.tables_without_rowid_index() <> 0 THEN
+    RAISE EXCEPTION 'prepare_live_switch_step() stopped with % registered tables without a rowid index',
+      pg_temp.tables_without_rowid_index();
+  END IF;
+  IF hive.app_is_forking('hafbe_bal') OR hive.app_is_forking('hafbe_app') THEN
+    RAISE EXCEPTION 'building the rowid indexes switched a context to forking';
+  END IF;
+  RAISE NOTICE 'rowid index steps: %', __rowid_steps;
 END
 $$;
 
