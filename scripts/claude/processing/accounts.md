@@ -89,17 +89,24 @@ Maintained by `db/process_account_ops_count.sql`:
   that `hive.get_impacted_accounts()` returns it for: HAF writes one
   `account_operations` row per such pair (checked on the 5M-block HAF: identical for
   all 92,462 accounts). `hafd.account_operations` has no index by block, so the
-  range cannot be read from it. It does nothing while the context is not forking:
-  decoding every operation costs about 2 us, hours over the whole chain.
+  range cannot be read from it. It does nothing until `account_ops_count_filled()`
+  (the context is forking, or `fill_account_ops_count_ahead()` left its row in
+  `hafbe_app.account_ops_count_kept`): decoding every operation costs about 2 us,
+  hours over the whole chain.
 - `finalize_account_ops_count(_last_block)` sets every account's count from one
   backward probe of `hafd.account_operations`' `(account_id, account_op_seq_no)`
   index (`account_ops_counts_until()`; through the context's
   `account_operations_view` the planner sorts all of an account's rows instead, so
-  the bound must be an irreversible block). `log_and_process_blocks()`
+  the bound must be an irreversible block). `prepare_live_switch()` calls it through
+  `fill_account_ops_count_ahead()` in one of the last massive iterations, up to that
+  range's last block, so the later massive ranges and the LIVE blocks are added to
+  it; else `log_and_process_blocks()`
   calls it on the first LIVE block, before `hive.app_context_set_forking()` (as the
   balance tracker's finalization: no shadow rows), up to the block before; and
   `create_hafbe_indexes()` up to the context's block, for a sync finished from
-  outside the main loop (CI). A no-op once the context is forking.
+  outside the main loop (CI; that fill alone does not switch the counting on, so
+  massive ranges processed after it, such as the mock blocks, are left to the next
+  fill). A no-op once `account_ops_count_filled()`.
 
 Like `wallet_stats_by_day`, the table is created in its own DO block, so a
 reinstall over an existing context gets it. For a forking context the block fills it

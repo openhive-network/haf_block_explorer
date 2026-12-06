@@ -36,14 +36,72 @@ END
 $$;
 
 /*
+ * account_ops_count_kept: Present (one row) once fill_account_ops_count_ahead()
+ * has filled hafbe_app.account_ops_count in the massive sync: from then on
+ * process_account_ops_count() adds every range, massive or LIVE, to it.
+ *
+ * Not registered with HAF: only read while the context is not forking yet.
+ */
+CREATE TABLE IF NOT EXISTS hafbe_app.account_ops_count_kept (
+    filled_to INT NOT NULL  -- Last block of the fill
+);
+
+/*
+ * account_ops_count_filled: Whether hafbe_app.account_ops_count holds every
+ * account's count up to the context's block and process_account_ops_count()
+ * adds each later range to it: once the context is forking (the table is then
+ * filled, see below), or after fill_account_ops_count_ahead().
+ *
+ * A fill by finalize_account_ops_count() alone does not count: a sync finished
+ * from outside the main loop (CI) fills the table and may then process more
+ * blocks in massive sync, which it leaves to the next fill.
+ */
+CREATE OR REPLACE FUNCTION hafbe_app.account_ops_count_filled()
+RETURNS BOOLEAN
+LANGUAGE plpgsql STABLE
+AS
+$$
+BEGIN
+  RETURN hive.app_is_forking('hafbe_app')
+    OR EXISTS (SELECT 1 FROM hafbe_app.account_ops_count_kept);
+END
+$$;
+
+/*
+ * fill_account_ops_count_ahead: finalize_account_ops_count(_last_block) in the
+ * massive sync, ahead of the first LIVE block, after which
+ * process_account_ops_count() adds the later massive ranges and the LIVE blocks.
+ * A no-op once account_ops_count_filled().
+ *
+ * PARAMETERS:
+ *   _last_block - Last block the context has processed
+ */
+CREATE OR REPLACE FUNCTION hafbe_app.fill_account_ops_count_ahead(_last_block INT)
+RETURNS VOID
+LANGUAGE plpgsql VOLATILE
+AS
+$$
+BEGIN
+  IF hafbe_app.account_ops_count_filled() THEN
+    RETURN;
+  END IF;
+
+  PERFORM hafbe_app.finalize_account_ops_count(_last_block);
+  INSERT INTO hafbe_app.account_ops_count_kept (filled_to) VALUES (_last_block);
+END
+$$;
+
+/*
  * finalize_account_ops_count: Sets hafbe_app.account_ops_count to the counts as
  * of _last_block, while the context is not yet forking.
  *
- * process_account_ops_count() maintains the table only once the context is
- * forking: during the initial massive sync this one pass per account replaces
- * decoding every operation of the chain. It runs before the switch to forking so
- * that HAF's rewind triggers do not copy a row per account into the shadow table
- * (haf#346). A no-op once the context is forking.
+ * process_account_ops_count() maintains the table only once it is filled: during
+ * the initial massive sync this one pass per account replaces decoding every
+ * operation of the chain. It runs before the switch to forking so that HAF's
+ * rewind triggers do not copy a row per account into the shadow table (haf#346):
+ * in one of the last massive iterations (fill_account_ops_count_ahead() from
+ * hafbe_app.prepare_live_switch()), else on the first LIVE block. A no-op once
+ * account_ops_count_filled().
  *
  * The only block-processing step that reads hafd.account_operations. When the
  * massive sync started while hived replayed (early block processing), hived
@@ -61,7 +119,7 @@ LANGUAGE plpgsql VOLATILE
 AS
 $$
 BEGIN
-  IF hive.app_is_forking('hafbe_app') THEN
+  IF hafbe_app.account_ops_count_filled() THEN
     RETURN;
   END IF;
 
@@ -90,8 +148,9 @@ $$;
  * the range's operations that impact it. hafd.account_operations itself has no
  * index by block, so the range is read from the operations instead.
  *
- * Does nothing while the context is not forking (initial massive sync):
- * finalize_account_ops_count() fills the table before the switch to forking.
+ * Does nothing until account_ops_count_filled() (initial massive sync):
+ * finalize_account_ops_count() fills the table before the switch to forking, up
+ * to the block before the first range this then counts, massive or LIVE.
  */
 CREATE OR REPLACE FUNCTION hafbe_app.process_account_ops_count(_from INT, _to INT)
 RETURNS VOID
@@ -99,7 +158,7 @@ LANGUAGE plpgsql VOLATILE
 AS
 $$
 BEGIN
-  IF NOT hive.app_is_forking('hafbe_app') THEN
+  IF NOT hafbe_app.account_ops_count_filled() THEN
     RETURN;
   END IF;
 
