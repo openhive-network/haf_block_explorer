@@ -175,10 +175,9 @@ database (32 min and more on mainnet).
 
 ### HAF table indexes (`hafd.operations`, `hafd.blocks`)
 
-`register_haf_indexes()` registers `uq_blocks_hash`, the three
-`hive_operations_comment_search_*` indexes and, when `app_status.blocksearch_indexes`
-is set, the block search indexes, with `hive.app_register_index_dependency`.
-hived builds them; when it registers decides how:
+`register_haf_indexes()` registers `uq_blocks_hash` and, when
+`app_status.blocksearch_indexes` is set, the block search indexes, with
+`hive.app_register_index_dependency`. hived builds them; when it registers decides how:
 
 - **Install, HAF not ready** (`install_app.sh` calls
   `register_haf_indexes_before_index_phase()`, which registers only while
@@ -193,7 +192,18 @@ hived builds them; when it registers decides how:
   other app until they finish.
 
 `create_hafbe_indexes()` always calls `register_haf_indexes()`; re-registering is a
-no-op. `isIndexesCreated()` probes a hafbe_app index, never one of these, so the
+no-op.
+
+The three `hive_operations_comment_search_*` indexes (35, 6.3 and 4.9 GB on mainnet,
+over an hour each) are registered only by `register_comment_search_indexes()`, which
+only `create_hafbe_indexes()` calls, never the install: in HAF's index phase they
+were its critical path. hived's poller builds them with `CREATE INDEX CONCURRENTLY`
+after HAF is live (deferred while any context finalizes its sync;
+`hive.missing_index_builds` shows them waiting). Until they exist,
+`get_comment_operations` / `get_comment_permlinks` fail in
+`validate_comment_search_indexes()` with a "not created yet ... retry later" error.
+A database that registered them at install with an older hafbe keeps that
+registration; one where they exist is left as is. `isIndexesCreated()` probes a hafbe_app index, never one of these, so the
 LIVE gate does not depend on when they were built. Nothing in block processing
 reads them (see the bullets above), so their presence during the massive sync does
 not change its plans. An install that lands while `hive.restore_indexes` is already

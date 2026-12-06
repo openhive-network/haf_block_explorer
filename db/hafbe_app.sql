@@ -1490,7 +1490,8 @@ $$;
  * - after it (create_hafbe_indexes() at hafbe's MASSIVE->LIVE switch): hived's
  *   poll_and_create_indexes() thread, with CREATE INDEX CONCURRENTLY, which
  *   holds back the xmin horizon of every other app for the whole build.
- * Registering an already registered command is a no-op, so both may run.
+ * Registering an already registered command is a no-op, so both may run. * The comment search indexes are not among them: see
+ * register_comment_search_indexes().
  */
 CREATE OR REPLACE FUNCTION hafbe_app.register_haf_indexes()
 RETURNS VOID
@@ -1508,44 +1509,6 @@ BEGIN
   PERFORM hive.app_register_index_dependency(
     'hafbe_app',
     'CREATE UNIQUE INDEX IF NOT EXISTS uq_blocks_hash ON hafd.blocks USING btree (hash)'
-  );
-
-  -- Always-on: comment search indexes
-  PERFORM hive.app_register_index_dependency(
-    'hafbe_app',
-    $cmd$
-    CREATE INDEX IF NOT EXISTS hive_operations_comment_search_permlink ON hafd.operations USING btree
-    (
-        (body_value ->>'author'),
-        hafd.operation_id_to_block_num(id) DESC
-    )
-    WHERE op_type_id = 1
-    $cmd$
-  );
-
-  PERFORM hive.app_register_index_dependency(
-    'hafbe_app',
-    $cmd$
-    CREATE INDEX IF NOT EXISTS hive_operations_comment_search_permlink_parent_author ON hafd.operations USING btree
-    (
-        (body_value ->>'author'),
-        (body_value ->>'parent_author'),
-        hafd.operation_id_to_block_num(id) DESC
-    )
-    WHERE op_type_id = 1
-    $cmd$
-  );
-
-  PERFORM hive.app_register_index_dependency(
-    'hafbe_app',
-    $cmd$
-    CREATE INDEX IF NOT EXISTS hive_operations_comment_search_permlink_author ON hafd.operations USING btree
-    (
-        (body_value ->>'author'),
-        (body_value ->>'permlink')
-    )
-    WHERE op_type_id IN (0, 1, 17, 19, 51, 52, 53, 61, 63, 72, 73)
-    $cmd$
   );
 
   -- Optional: block search indexes
@@ -1589,6 +1552,69 @@ BEGIN
   END IF;
 
   RAISE NOTICE 'HAF indexes registered.';
+END
+$$;
+
+/**
+ * register_comment_search_indexes()
+ * ---------------------------------
+ * Register the three hive_operations_comment_search_* indexes on hafd.operations,
+ * which only get_comment_operations and get_comment_permlinks read (behind
+ * validate_comment_search_indexes()).
+ *
+ * Called only from create_hafbe_indexes(), which runs once HAF is ready
+ * (prepare_live_switch()) or on hafbe's first LIVE block, never at install: built
+ * in HAF's index phase they were its critical path (35, 6.3 and 4.9 GB, over an
+ * hour each on mainnet). Registered after it, hived's poll_and_create_indexes()
+ * builds them with CREATE INDEX CONCURRENTLY, deferred while any context finalizes
+ * its sync. Registering an already registered or existing index is a no-op.
+ */
+CREATE OR REPLACE FUNCTION hafbe_app.register_comment_search_indexes()
+RETURNS VOID
+LANGUAGE plpgsql VOLATILE
+AS
+$$
+BEGIN
+  RAISE NOTICE 'Registering comment search indexes for hafbe_app...';
+
+  PERFORM hive.app_register_index_dependency(
+    'hafbe_app',
+    $cmd$
+    CREATE INDEX IF NOT EXISTS hive_operations_comment_search_permlink ON hafd.operations USING btree
+    (
+        (body_value ->>'author'),
+        hafd.operation_id_to_block_num(id) DESC
+    )
+    WHERE op_type_id = 1
+    $cmd$
+  );
+
+  PERFORM hive.app_register_index_dependency(
+    'hafbe_app',
+    $cmd$
+    CREATE INDEX IF NOT EXISTS hive_operations_comment_search_permlink_parent_author ON hafd.operations USING btree
+    (
+        (body_value ->>'author'),
+        (body_value ->>'parent_author'),
+        hafd.operation_id_to_block_num(id) DESC
+    )
+    WHERE op_type_id = 1
+    $cmd$
+  );
+
+  PERFORM hive.app_register_index_dependency(
+    'hafbe_app',
+    $cmd$
+    CREATE INDEX IF NOT EXISTS hive_operations_comment_search_permlink_author ON hafd.operations USING btree
+    (
+        (body_value ->>'author'),
+        (body_value ->>'permlink')
+    )
+    WHERE op_type_id IN (0, 1, 17, 19, 51, 52, 53, 61, 63, 72, 73)
+    $cmd$
+  );
+
+  RAISE NOTICE 'Comment search indexes registered.';
 END
 $$;
 
@@ -1714,6 +1740,8 @@ BEGIN
   -- Register indexes on HAF tables an install onto a ready HAF left out (see
   -- register_haf_indexes_before_index_phase()); a no-op for the ones it registered.
   PERFORM hafbe_app.register_haf_indexes();
+  -- Never registered at install, so that HAF's index phase does not build them.
+  PERFORM hafbe_app.register_comment_search_indexes();
 
   -- For a database whose massive sync is finished from outside the main loop
   -- (CI's sync job): prepare_live_switch() or the first LIVE block does it

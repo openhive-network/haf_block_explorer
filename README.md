@@ -266,6 +266,23 @@ Used when caught up with blockchain head:
 - **Optimization**: `synchronous_commit = ON` for data safety
 - **Behavior**: Updates cache tables for fast API queries
 
+#### Comment search indexes
+
+`/accounts/{account-name}/operations/comments/{permlink}` and
+`/accounts/{account-name}/comments` need three expression indexes on
+`hafd.operations` (`hive_operations_comment_search_*`, about 46 GB together on
+mainnet). hafbe registers them only at its switch to LIVE, after HAF has left
+its index phase, so a full replay's index phase does not build them; hived then builds them with
+`CREATE INDEX CONCURRENTLY`, deferred while any context finalizes its sync
+(`psql-index-build-finalizing-distance`, `psql-index-build-max-deferral`).
+`hive.missing_index_builds` lists them until they are built.
+
+Expect each build to take an hour or more on mainnet (76-85 minutes in a
+2026-12 replay). For as long as a build scans `hafd.operations` it holds back the
+database's xmin horizon, so vacuum cannot remove dead rows anywhere in it. Until
+the indexes exist, both endpoints return an error saying they are not created
+yet; retry later.
+
 ### Block Processing
 
 Each block range runs through these processors in order:
