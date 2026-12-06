@@ -219,7 +219,8 @@ $$;
  * validate_comment_search_indexes: Validates that comment search indexes are
  * installed and ready for use.
  *
- * RAISES: Exception if hafbe_app.isCommentSearchIndexesCreated() returns FALSE.
+ * RAISES: Exception if hafbe_app.isCommentSearchIndexesCreated() returns FALSE,
+ * which it does until hived has built them after hafbe goes LIVE.
  *
  * USAGE: Called at the start of comment search endpoints.
  */
@@ -231,7 +232,7 @@ AS
 $$
 BEGIN
   IF NOT hafbe_app.isCommentSearchIndexesCreated() THEN
-    RAISE EXCEPTION 'Comment search indexes are not installed';
+    RAISE EXCEPTION 'Comment search indexes are not created yet: they are built after HAF Block Explorer finishes its sync; retry later';
   END IF;
 END
 $$;
