@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# HAF Block Explorer: account_ops_count across the switch to LIVE
+# HAF Block Explorer: the work that ends the massive sync, ahead of LIVE
 # =============================================================================
 #
 # Runs live_switch.sql against a database with hafbe synced and not LIVE yet, as
@@ -27,7 +27,8 @@ print_help() {
     cat <<EOH
 Usage: $0 [OPTIONS]
 
-Checks the account_ops_count fill and the near-head gate of hafbe_app.prepare_live_switch.
+Checks the account_ops_count fill, the near-head gate and the balance tracker steps of
+hafbe_app.prepare_live_switch.
 
 OPTIONS:
     --host=HOSTNAME        PostgreSQL hostname (default: localhost)

@@ -244,8 +244,14 @@ of the first LIVE block: with the table emptied, `prepare_live_switch()` must do
 the chain head and `process_account_ops_count()` nothing before the fill; a
 `fill_account_ops_count_ahead()` 10000 blocks before the context's block plus `process_account_ops_count()` over the rest must equal a fill at
 the context's block for every account, and a second `finalize_account_ops_count()` must change
-nothing. It logs each step's duration. Everything is rolled back; the role must be a member of
-`hafbe_owner`. The switch itself (`hive.app_context_set_forking`) needs a HAF at the chain head and
+nothing. Then, with the balance tracker's `hafbe_bal` put back as its massive sync leaves it
+(app indexes dropped with `hive.app_save_and_drop_indexes`, rollups and
+`period_rollups_backfilled` emptied), `prepare_live_switch_step()` must run its
+`finalize_massive_sync_before_forking()` and then its `finalize_massive_sync_restore_indexes()`,
+one per call, leaving the rollups backfilled, the indexes restored and both contexts non-forking,
+then do nothing; both balance tracker steps called again must change no rollup row. It logs each
+step's duration. Everything is rolled back; the role must be a member of
+`hafbe_owner` (which is a member of `btracker_owner`). The switch itself (`hive.app_context_set_forking`) needs a HAF at the chain head and
 is not run here: its steps' durations are the `[LIVE SWITCH]` NOTICEs of the block processor.
 
 ### Performance Tests

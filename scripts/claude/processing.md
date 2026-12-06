@@ -134,11 +134,21 @@ database (32 min and more on mainnet).
 - **Last massive iterations**: `log_and_process_blocks()` calls
   `prepare_live_switch(last_block)` after each massive range. Once the range ends
   within 100,000 blocks of `hive.get_estimated_hive_head_block()` and
-  `hive.is_instance_ready()`, it does one step per iteration, each committed with
-  it: `fill_account_ops_count_ahead(last_block)`, then `create_hafbe_indexes()`. The
-  later massive ranges keep both current (`process_account_ops_count()` adds them,
-  the indexes are maintained). A sync that reaches LIVE first leaves the rest to the
-  first LIVE block.
+  `hive.is_instance_ready()`, it does one step per iteration
+  (`prepare_live_switch_step()`), each committed with it:
+  `fill_account_ops_count_ahead(last_block)`, then `create_hafbe_indexes()`, then the
+  balance tracker's `finalize_massive_sync_before_forking()` (rollup backfill and
+  history key-order rewrite; done once its `period_rollups_maintained()`), then its
+  `finalize_massive_sync_restore_indexes()` (done once its `isIndexesCreated()`; the
+  context stays non-forking). The later massive ranges keep all of it current
+  (`process_account_ops_count()` adds them, the indexes are maintained, the balance
+  tracker upserts its rollups per batch). The balance tracker steps are looked up
+  in `<btracker context>.` with `to_regproc`: a balance tracker without
+  `finalize_massive_sync_restore_indexes` leaves them to the first LIVE block.
+  They are `SECURITY DEFINER`, executable by `btracker_owner`, of which
+  `hafbe_owner` is a member. Their locks would send a range processed later in the
+  same transaction to the balance tracker's serial path; none is, as they run after
+  the iteration's range. A sync that reaches LIVE first leaves the rest to the first LIVE block.
 - **First LIVE block** (the context not forking yet), in one transaction:
   `finalize_account_ops_count()` (no-op when done), the balance tracker's
   `finalize_massive_sync_before_forking()`, `request_tables_freeze()`,
@@ -148,9 +158,11 @@ database (32 min and more on mainnet).
   `process_blocks()` (`create_hafbe_indexes()` when not done) and the state
   providers. Each step logs a `[LIVE SWITCH] <step>: <seconds> s` NOTICE; the
   steps of `prepare_live_switch()` log the same prefix.
-- What remains in the first LIVE block is HAF's and the balance tracker's: neither
-  `hive.create_rowid_index()` (no `IF NOT EXISTS`) nor the balance tracker's
-  finalization (its done-marker is transaction-local) can be run ahead from here.
+- What remains in the first LIVE block is HAF's: `hive.create_rowid_index()` (no
+  `IF NOT EXISTS`) cannot be run ahead from here. After the balance tracker steps,
+  its `finalize_massive_sync_before_forking()` and the `finalize_massive_sync()` in
+  `btracker_process_blocks()` only check their markers (the latter still switches
+  the context to forking, already done by then).
 
 ### HAF table indexes (`hafd.operations`, `hafd.blocks`)
 
@@ -239,7 +251,9 @@ HAFBE delegates some processing to integrated submodules:
 - **Called via**: `btracker_process_blocks()` in `log_and_process_blocks()`
 - **Purpose**: Account balances (HIVE, HBD, VESTS, savings, delegations)
 - **Schema**: `hafbe_bal`
-- **Finalization**: on the first LIVE block (see "Switch to LIVE") `log_and_process_blocks()` calls
+- **Finalization**: in the last massive iterations `prepare_live_switch()` runs btracker's
+  `finalize_massive_sync_before_forking()` and `finalize_massive_sync_restore_indexes()`, one
+  per iteration (see "Switch to LIVE"); else, on the first LIVE block, `log_and_process_blocks()` calls
   btracker's `finalize_massive_sync_before_forking()` before switching both
   contexts to forking. Besides backfilling the rollups, it sets the history
   tables back to LOGGED and queues one `'freeze'` vacuum request

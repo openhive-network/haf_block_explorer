@@ -7,7 +7,13 @@
 --   3. fill_account_ops_count_ahead() at the block 10000 blocks before the context's block, then
 --      process_account_ops_count() over the rest, as the massive iterations after the fill add them,
 --      gives every account the count a fill at the context's block gives;
---   4. a second finalize_account_ops_count() (the first LIVE block's) changes nothing.
+--   4. a second finalize_account_ops_count() (the first LIVE block's) changes nothing;
+--   5. with the balance tracker (hafbe_bal) put back as its massive sync leaves it (app indexes
+--      dropped through HAF, rollups empty and not backfilled), prepare_live_switch_step() does its
+--      finalize_massive_sync_before_forking() in one call and its
+--      finalize_massive_sync_restore_indexes() in the next, which leave the rollups backfilled and
+--      maintained, the indexes restored and both contexts non-forking, and then nothing; a further
+--      step and both balance tracker steps called again change no rollup row.
 -- Each step logs its duration. Skipped on a forking context. Everything is rolled back.
 
 \set ON_ERROR_STOP on
@@ -36,7 +42,7 @@ BEGIN
   END IF;
 
   __ts := clock_timestamp();
-  PERFORM hafbe_app.prepare_live_switch(__split);
+  PERFORM hafbe_app.prepare_live_switch(__split, 'hafbe_bal');
   IF hafbe_app.account_ops_count_filled() OR EXISTS (SELECT 1 FROM hafbe_app.account_ops_count) THEN
     RAISE EXCEPTION 'prepare_live_switch(%) filled account_ops_count % blocks from the estimated head',
       __split, hive.get_estimated_hive_head_block() - __split;
@@ -75,6 +81,74 @@ BEGIN
   END IF;
   SELECT count(*) INTO __rows FROM hafbe_app.account_ops_count;
   RAISE NOTICE 'all % accounts match a fill at block %', __rows, __to;
+END
+$$;
+
+CREATE FUNCTION pg_temp.rollup_counts()
+RETURNS TEXT LANGUAGE sql STABLE AS $f$
+  SELECT format('balance day %s, balance month %s, saving day %s, saving month %s, backfill markers %s',
+    (SELECT count(*) FROM hafbe_bal.balance_history_by_day), (SELECT count(*) FROM hafbe_bal.balance_history_by_month),
+    (SELECT count(*) FROM hafbe_bal.saving_history_by_day), (SELECT count(*) FROM hafbe_bal.saving_history_by_month),
+    (SELECT count(*) FROM hafbe_bal.period_rollups_backfilled))
+$f$;
+
+DO $$
+DECLARE
+  __block CONSTANT INT := hive.app_get_current_block_num('hafbe_app');
+  __steps TEXT[] := '{}';
+  __step  TEXT;
+  __counts TEXT;
+BEGIN
+  IF hive.app_is_forking('hafbe_app') THEN
+    RETURN;
+  END IF;
+
+  SET LOCAL ROLE btracker_owner;
+  IF hafbe_bal.isIndexesCreated() THEN
+    PERFORM hive.app_save_and_drop_indexes('hafbe_bal');
+  END IF;
+  DELETE FROM hafbe_bal.period_rollups_backfilled;
+  DELETE FROM hafbe_bal.balance_history_by_day;
+  DELETE FROM hafbe_bal.balance_history_by_month;
+  DELETE FROM hafbe_bal.saving_history_by_day;
+  DELETE FROM hafbe_bal.saving_history_by_month;
+  SET LOCAL ROLE hafbe_owner;
+  IF hafbe_bal.isIndexesCreated() OR hafbe_bal.period_rollups_maintained() OR hive.app_is_forking('hafbe_bal') THEN
+    RAISE EXCEPTION 'hafbe_bal not as massive sync leaves it (indexes %, rollups maintained %, forking %)',
+      hafbe_bal.isIndexesCreated(), hafbe_bal.period_rollups_maintained(), hive.app_is_forking('hafbe_bal');
+  END IF;
+
+  LOOP
+    __step := hafbe_app.prepare_live_switch_step(__block, 'hafbe_bal');
+    EXIT WHEN __step IS NULL OR cardinality(__steps) > 4;
+    __steps := __steps || __step;
+  END LOOP;
+  -- the sync leaves hafbe's own steps done, though the indexes may be left to here
+  IF array_remove(__steps, 'create_hafbe_indexes') IS DISTINCT FROM ARRAY[
+       'finalize_massive_sync_before_forking (balance tracker)',
+       'finalize_massive_sync_restore_indexes (balance tracker)'] THEN
+    RAISE EXCEPTION 'prepare_live_switch_step() did %, not the balance tracker''s two steps one per call', __steps;
+  END IF;
+  IF NOT hafbe_bal.period_rollups_maintained() OR NOT hafbe_bal.isIndexesCreated()
+     OR hive.app_is_forking('hafbe_bal') OR hive.app_is_forking('hafbe_app') THEN
+    RAISE EXCEPTION 'after the steps: rollups maintained %, indexes %, forking hafbe_bal %, hafbe_app %',
+      hafbe_bal.period_rollups_maintained(), hafbe_bal.isIndexesCreated(),
+      hive.app_is_forking('hafbe_bal'), hive.app_is_forking('hafbe_app');
+  END IF;
+  IF NOT EXISTS (SELECT FROM hafbe_bal.balance_history_by_day) THEN
+    RAISE EXCEPTION 'finalize_massive_sync_before_forking() backfilled no balance_history_by_day row';
+  END IF;
+  __counts := pg_temp.rollup_counts();
+  RAISE NOTICE 'balance tracker steps done: %', __counts;
+
+  IF hafbe_app.prepare_live_switch_step(__block, 'hafbe_bal') IS NOT NULL THEN
+    RAISE EXCEPTION 'prepare_live_switch_step() did a step after all were done';
+  END IF;
+  PERFORM hafbe_bal.finalize_massive_sync_before_forking('hafbe_bal');
+  PERFORM hafbe_bal.finalize_massive_sync_restore_indexes('hafbe_bal');
+  IF pg_temp.rollup_counts() <> __counts THEN
+    RAISE EXCEPTION 'the balance tracker steps called again changed the rollups: % then %', __counts, pg_temp.rollup_counts();
+  END IF;
 END
 $$;
 
