@@ -1260,6 +1260,41 @@ $$
 $$;
 
 /**
+ * finalize_step_name()
+ * --------------------
+ * The name prepare_live_switch_step() logs and returns for the balance
+ * tracker's next finalize_massive_sync_before_forking_step() call: the phase it
+ * runs and, for a rollup chunk, the account it starts after, as its progress
+ * table holds them ('order_balance_history' before the first call). A key-order
+ * rewrite is one CLUSTER that cannot be split, so its time shows in the log
+ * apart from the rollup chunks'. Without the step function, the monolithic
+ * call's name.
+ *
+ * @param _context_btracker  The embedded balance tracker's context (its schema)
+ */
+CREATE OR REPLACE FUNCTION hafbe_app.finalize_step_name(_context_btracker hive.context_name)
+RETURNS TEXT
+LANGUAGE plpgsql STABLE
+AS
+$$
+DECLARE
+  __phase TEXT;
+  __after INT;
+BEGIN
+  IF to_regproc(format('%I.finalize_massive_sync_before_forking_step', _context_btracker)) IS NULL THEN
+    RETURN 'finalize_massive_sync_before_forking (balance tracker)';
+  END IF;
+
+  EXECUTE format(
+    'SELECT p.phase, CASE p.phase WHEN ''balance_rollups'' THEN p.balance_through WHEN ''saving_rollups'' THEN p.saving_through END
+     FROM %I.period_rollups_backfill_progress p', _context_btracker)
+  INTO __phase, __after;
+  RETURN format('finalize_massive_sync_before_forking_step %s%s (balance tracker)',
+    COALESCE(__phase, 'order_balance_history'), ' after account ' || __after);
+END
+$$;
+
+/**
  * prepare_live_switch_step()
  * --------------------------
  * Does the next step of the work that ends the massive sync (see
@@ -1281,10 +1316,13 @@ $$;
  *    until it is done, the next step waits too
  * 2. create_hafbe_indexes(): the later massive iterations maintain them, and
  *    process_blocks() skips its own call on the first LIVE block
- * 3. the balance tracker's finalize_massive_sync_before_forking(): its rollup
- *    backfill and history key-order rewrite; done once
- *    period_rollups_maintained(), after which its massive batches keep the rollups
- *    current. Joins its context's blocks_view (hafd.blocks)
+ * 3. the balance tracker's finalize_massive_sync_before_forking_step(): one chunk
+ *    per call of its history key-order rewrite and rollup backfill, named by the
+ *    phase it runs (finalize_step_name()); done once period_rollups_maintained()
+ *    (with its last chunk), after which its massive batches keep the rollups
+ *    current. A balance tracker without the step function does it all in one
+ *    call (finalize_massive_sync_before_forking()). Reads its context's
+ *    blocks_view (hafd.blocks)
  * 4. the balance tracker's finalize_massive_sync_restore_indexes(): its index
  *    restore; done once its isIndexesCreated(). The context stays non-forking.
  * 5. create_rowid_indexes(): the hive_rowid indexes of the registered tables of
@@ -1330,7 +1368,7 @@ BEGIN
     EXECUTE format('SELECT %I.period_rollups_maintained()', _context_btracker) INTO __done;
     IF NOT __done THEN
       IF hafbe_app.haf_tables_restored(ARRAY[format('%I.blocks_view', _context_btracker)]) THEN
-        __step := 'finalize_massive_sync_before_forking (balance tracker)';
+        __step := hafbe_app.finalize_step_name(_context_btracker);
       END IF;
     ELSE
       EXECUTE format('SELECT %I.isIndexesCreated()', _context_btracker) INTO __done;
@@ -1360,8 +1398,10 @@ BEGIN
       PERFORM hafbe_app.create_hafbe_indexes();
     WHEN 'finalize_massive_sync_before_forking (balance tracker)' THEN
       EXECUTE format('SELECT %I.finalize_massive_sync_before_forking(%L)', _context_btracker, _context_btracker);
-    ELSE
+    WHEN 'finalize_massive_sync_restore_indexes (balance tracker)' THEN
       EXECUTE format('SELECT %I.finalize_massive_sync_restore_indexes(%L)', _context_btracker, _context_btracker);
+    ELSE
+      EXECUTE format('SELECT %I.finalize_massive_sync_before_forking_step(%L)', _context_btracker, _context_btracker);
   END CASE;
 
   RAISE NOTICE '[LIVE SWITCH] % at block % before LIVE: % s, schema % % (% by the step), HAF ready: %',

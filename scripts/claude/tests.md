@@ -260,9 +260,13 @@ the chain head and `process_account_ops_count()` nothing before the fill; a
 the context's block for every account, and a second `finalize_account_ops_count()` must change
 nothing. Then, with the balance tracker's `hafbe_bal` put back as its massive sync leaves it
 (app indexes dropped with `hive.app_save_and_drop_indexes`, rollups and
-`period_rollups_backfilled` emptied), `prepare_live_switch_step()` must run its
-`finalize_massive_sync_before_forking()` and then its `finalize_massive_sync_restore_indexes()`,
-one per call, leaving the rollups backfilled, the indexes restored and both contexts non-forking,
+`period_rollups_backfilled` emptied) and its `custom.btracker_rollup_backfill_chunk_rows` a third of
+`account_balance_history`, `prepare_live_switch_step()` must run its
+`finalize_massive_sync_before_forking_step()` one chunk per call, named by phase (both key-order
+rewrites, two or more balance rollup chunks, the savings ones, the freeze), with
+`period_rollups_maintained()` false until the last chunk; a balance rollup chunk rolled back (an
+exception block) must leave the next step's name and no rollup row, and the next call redo it;
+then its `finalize_massive_sync_restore_indexes()`, leaving the rollups backfilled, the indexes restored and both contexts non-forking,
 and both balance tracker steps called again must change no rollup row. Then, on a HAF with
 `hive.app_create_rowid_index`, a step with a zero rowid budget must build the `hive_rowid` index
 of exactly one registered table of `hafbe_app` or `hafbe_bal`, the largest left, and a step with
@@ -274,7 +278,7 @@ nothing. Last, after a rollback to a savepoint taken before all of the above (so
 transaction holds none of its locks), with hafbe (account_ops_count emptied, `account_proxies_history_source_op` dropped) and
 `hafbe_bal` put back as the massive sync leaves them and HAF in its index phase (every core index
 `missing` but `hafd.blocks`', comment search registrations deleted) it must do nothing far from the
-head, and near it, one step per call, the balance tracker's two steps then only rowid index steps;
+head, and near it, one step per call, the balance tracker's finalize chunks and index restore then only rowid index steps;
 once the `hafd.account_operations` indexes are `created`, still nothing (the fill reads
 `hafd.accounts` too), and once those of `hafd.accounts` are, the fill then `create_hafbe_indexes()`,
 without registering the comment search indexes, which `create_hafbe_indexes()` registers once HAF

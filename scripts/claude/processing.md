@@ -156,8 +156,17 @@ database (32 min and more on mainnet).
   its duration, the size of the schema it writes and the step's change of it, and
   whether HAF was ready:
   `fill_account_ops_count_ahead(last_block)`, then `create_hafbe_indexes()`, then the
-  balance tracker's `finalize_massive_sync_before_forking()` (rollup backfill and
-  history key-order rewrite; done once its `period_rollups_maintained()`), then its
+  balance tracker's `finalize_massive_sync_before_forking_step()`, one chunk per call:
+  the key-order rewrite (`CLUSTER`) of `account_balance_history`, then of
+  `account_savings_history`, the balance rollups one account range per call, the savings
+  ones, then the freeze request and marker (chunk size
+  `custom.btracker_rollup_backfill_chunk_rows`, default 10M history rows; the first
+  `CLUSTER` cannot be split). Each call is logged under the phase it runs and, for a
+  rollup chunk, the account it starts after (`finalize_step_name()`, from the balance
+  tracker's `period_rollups_backfill_progress`); done once its
+  `period_rollups_maintained()`, which only the last chunk turns true. A balance tracker
+  without the step function gets its monolithic `finalize_massive_sync_before_forking()`
+  in one call instead. Then its
   `finalize_massive_sync_restore_indexes()` (done once its `isIndexesCreated()`; the
   context stays non-forking), then `create_rowid_indexes()`: the `hive_rowid`
   indexes of the registered tables of `hafbe_app` and the balance tracker context,
@@ -321,8 +330,8 @@ HAFBE delegates some processing to integrated submodules:
 - **Purpose**: Account balances (HIVE, HBD, VESTS, savings, delegations)
 - **Schema**: `hafbe_bal`
 - **Finalization**: while hafbe waits for HAF, `prepare_live_switch()` runs btracker's
-  `finalize_massive_sync_before_forking()` and `finalize_massive_sync_restore_indexes()`, one
-  per transaction (see "Switch to LIVE"); else, on the first LIVE block, `log_and_process_blocks()` calls
+  `finalize_massive_sync_before_forking_step()` chunks and then
+  `finalize_massive_sync_restore_indexes()`, one per transaction (see "Switch to LIVE"); else, on the first LIVE block, `log_and_process_blocks()` calls
   btracker's `finalize_massive_sync_before_forking()` before switching both
   contexts to forking. Besides backfilling the rollups, it sets the history
   tables back to LOGGED and queues one `'freeze'` vacuum request
