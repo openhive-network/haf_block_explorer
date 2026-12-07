@@ -167,6 +167,52 @@ choose_loop() {
     rm -f "$errfile"
 }
 
+# haf_app_driver.py idles on the client side between ranges and calls nothing then, so the
+# work that ends the massive sync, which hafbe would otherwise leave to its first LIVE block,
+# runs from here while hafbe waits for HAF: after a replay, through HAF's index phase.
+# hafbe_app.prepare_live_switch_idle() does one step per call, in its own transaction, and
+# nothing unless hafbe has caught up with HAF near the chain head; it never overlaps the
+# driver's iteration. Polls every LIVE_SWITCH_PREP_INTERVAL seconds, the first time after
+# one interval, and at once after a step; stops when hafbe_app is forking (its first LIVE
+# block did the rest) or the driver ($1) is gone. Its server messages go to the log like the
+# driver's.
+LIVE_SWITCH_PREP_INTERVAL=30
+live_switch_prep() {
+    local driver_pid="$1" log_file="$2" result forking errfile status pause=$LIVE_SWITCH_PREP_INTERVAL
+    local access="${POSTGRES_ACCESS%%\?*}?application_name=block_explorer_live_switch_prep"
+    errfile="$(mktemp)"
+    while :; do
+        while [ "$pause" -gt 0 ]; do
+            kill -0 "$driver_pid" 2>/dev/null || { rm -f "$errfile"; return 0; }
+            sleep 1
+            pause=$((pause - 1))
+        done
+        pause=$LIVE_SWITCH_PREP_INTERVAL
+        status=0
+        forking="$(psql "$access" -X -w -Atq -v ON_ERROR_STOP=on -c "SELECT hive.app_is_forking('hafbe_app')" 2>"$errfile")" || status=$?
+        if [ "$status" -eq 0 ] && [ "$forking" = "t" ]; then
+            rm -f "$errfile"
+            return 0
+        fi
+        if [ "$status" -eq 0 ]; then
+            # search_path as the driver's process_blocks procedure sets it; the backend gives
+            # up on a step once this process is gone
+            result="$(PGOPTIONS="${PGOPTIONS:+$PGOPTIONS }-c search_path=${BTRACKER_SCHEMA} -c client_connection_check_interval=10s" \
+                psql "$access" -X -w -Atq -v ON_ERROR_STOP=on \
+                -c "SELECT hafbe_app.prepare_live_switch_idle('hafbe_app', '${BTRACKER_SCHEMA}')" 2>"$errfile")" || status=$?
+            [ "$status" -eq 0 ] && [ -n "$result" ] && pause=0
+        fi
+        while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            line="$(date -u +%Y-%m-%dT%H:%M:%SZ) live_switch_prep: $line"
+            echo "$line"
+            if [ -n "$log_file" ] && [ "$log_file" != "STDOUT" ]; then
+                echo "$line" >> "$log_file"
+            fi
+        done < "$errfile"
+    done
+}
+
 # The generic HAF block-processing driver (haf#341) runs the registered
 # hafbe_app.process_blocks procedure per delivered range (hafbe_app plus the
 # embedded balance tracker context) and idles on its own connection between
@@ -197,6 +243,8 @@ run_driver() {
     fi
     echo "Balance tracker massive-sync parallelism: $BTRACKER_SYNC_PARALLELISM"
     date -uIseconds > /tmp/block_processing_startup_time.txt
+    # the exec below keeps this PID for the driver
+    live_switch_prep "$$" "$log_file" &
     # the driver appends to the log file itself (STDOUT = none)
     exec haf_app_driver.py --app=haf_block_explorer --postgres-url="$POSTGRES_ACCESS" --lock=haf_block_explorer --log-file="$log_file" "${limit_arg[@]}" "${parallel_arg[@]}"
 }
