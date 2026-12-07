@@ -19,13 +19,20 @@
 --      the largest left; with an hour's budget it builds all the rest in one call, largest first
 --      (by size before the call), and then does nothing; on an older HAF it does nothing
 --      (set_forking builds them);
---   7. prepare_live_switch_idle() (hafbe caught up with HAF and waiting, made the estimated head):
---      with every step done, nothing; with hafbe and the balance tracker as their massive sync leaves
---      them and HAF in its index phase (not ready, only hafd.blocks' core indexes restored), nothing
---      far from the head, and near it, one step per call, the balance tracker's two steps and the
---      rowid indexes, but not the account_ops_count fill nor hafbe's indexes; once HAF restored the
---      hafd.account_operations indexes, those two, without registering the comment search indexes,
---      which create_hafbe_indexes() registers once HAF is ready.
+--   7. no block range's transaction runs a step: log_and_process_blocks() calls none;
+--   8. prepare_live_switch_idle() (hafbe caught up with HAF and waiting, made the estimated head):
+--      with every step done, nothing;
+--   9. then, the above rolled back to a savepoint so that this transaction holds no lock of it, with
+--      hafbe and the balance tracker as their massive sync leaves them and HAF in its index phase
+--      (not ready, only hafd.blocks' core indexes restored), nothing far from the head, and near it,
+--      one step per call, the balance tracker's two steps and the rowid indexes, but not the
+--      account_ops_count fill nor hafbe's indexes; once HAF restored the hafd.account_operations
+--      indexes, still none of those two, as the fill reads hafd.accounts too; once it restored
+--      those, those two, without registering the comment search indexes, which
+--      create_hafbe_indexes() registers once HAF is ready. No step leaves this transaction holding a
+--      lock on a hafd table whose core indexes are missing, and none blocks run_test.sh's concurrent
+--      ACCESS EXCLUSIVE request on hafd.transactions (as HAF's restore of its primary key), pending
+--      behind another session's read: reading that table would wait behind it and hit lock_timeout.
 -- Runs as a role that may update hafd tables (haf_admin). Each step logs its duration. Skipped on a
 -- forking context. Everything is rolled back.
 
@@ -34,6 +41,19 @@
 BEGIN;
 
 SET ROLE hafbe_owner;
+
+-- the hafd tables this transaction has locked whose core indexes HAF has not restored
+CREATE FUNCTION pg_temp.held_unrestored_haf_tables()
+RETURNS TEXT[] LANGUAGE sql STABLE AS $f$
+  SELECT COALESCE(array_agg(DISTINCT c.relname::TEXT), '{}')
+  FROM pg_locks l
+  JOIN pg_class c ON c.oid = l.relation
+  WHERE l.pid = pg_backend_pid() AND l.locktype = 'relation'
+    AND c.relnamespace = 'hafd'::regnamespace AND c.relkind IN ('r', 'p')
+    AND NOT hafbe_app.haf_core_indexes_created(format('hafd.%I', c.relname))
+$f$;
+
+SAVEPOINT before_index_phase;
 
 DO $$
 DECLARE
@@ -271,12 +291,20 @@ BEGIN
 END
 $$;
 
+DO $$
+BEGIN
+  IF pg_get_functiondef('hafbe_app.log_and_process_blocks(hive.context_name, hive.context_name, hive.blocks_range)'::regprocedure)
+       ~ '(PERFORM|SELECT|:=)\s+hafbe_app\.prepare_live_switch' THEN
+    RAISE EXCEPTION 'log_and_process_blocks() runs a step of prepare_live_switch() inside a block range''s transaction';
+  END IF;
+END
+$$;
+
 -- hafbe caught up with HAF's last irreversible block and waiting (prepare_live_switch_idle()), as
--- after a replay while HAF restores its indexes.
+-- after a replay while HAF restores its indexes: every step done by the blocks above.
 DO $$
 DECLARE
   __block CONSTANT INT := hive.app_get_current_block_num('hafbe_app');
-  __steps TEXT[] := '{}';
   __step  TEXT;
 BEGIN
   IF hive.app_is_forking('hafbe_app') THEN
@@ -285,9 +313,7 @@ BEGIN
 
   -- HAF's last irreversible block is hafbe's, made the estimated chain head
   SET LOCAL ROLE NONE;
-  IF NOT (has_table_privilege('hafd.hive_state', 'UPDATE') AND has_table_privilege('hafd.blocks', 'UPDATE')
-          AND has_table_privilege('hafd.indexes_constraints', 'UPDATE')
-          AND has_table_privilege('hafd.indexes_constraints', 'DELETE')) THEN
+  IF NOT (has_table_privilege('hafd.hive_state', 'UPDATE') AND has_table_privilege('hafd.blocks', 'UPDATE')) THEN
     RAISE NOTICE 'SKIPPED prepare_live_switch_idle(): % may not update the hafd tables that fake HAF''s index phase', current_user;
     RETURN;
   END IF;
@@ -298,24 +324,54 @@ BEGIN
     RAISE EXCEPTION 'block % is not near the estimated head %', __block, hive.get_estimated_hive_head_block();
   END IF;
 
-  -- every step done by the blocks above: nothing left, as for the first LIVE block
   __step := hafbe_app.prepare_live_switch_idle('hafbe_app', 'hafbe_bal');
   IF __step IS NOT NULL THEN
     RAISE EXCEPTION 'prepare_live_switch_idle() did % with every step done', __step;
   END IF;
+END
+$$;
+
+-- releases the locks of everything above
+ROLLBACK TO SAVEPOINT before_index_phase;
+
+-- a step that reads hafd.transactions waits behind run_test.sh's pending ACCESS EXCLUSIVE request
+SET LOCAL lock_timeout = '60s';
+
+-- hafbe caught up with HAF's last irreversible block and waiting in HAF's index phase
+DO $$
+DECLARE
+  __block CONSTANT INT := hive.app_get_current_block_num('hafbe_app');
+  __steps TEXT[] := '{}';
+  __step  TEXT;
+  __restore INT;
+BEGIN
+  IF hive.app_is_forking('hafbe_app') THEN
+    RETURN;
+  END IF;
+
+  -- HAF's last irreversible block is hafbe's, made the estimated chain head
+  SET LOCAL ROLE NONE;
+  IF NOT (has_table_privilege('hafd.hive_state', 'UPDATE') AND has_table_privilege('hafd.blocks', 'UPDATE')
+          AND has_table_privilege('hafd.indexes_constraints', 'UPDATE')
+          AND has_table_privilege('hafd.indexes_constraints', 'DELETE')) THEN
+    RAISE NOTICE 'SKIPPED prepare_live_switch_idle() in the index phase: % may not update the hafd tables that fake it', current_user;
+    RETURN;
+  END IF;
+  UPDATE hafd.hive_state SET consistent_block = __block;
+  UPDATE hafd.blocks SET created_at = now() WHERE num = __block;
 
   -- HAF's index phase: no core index restored but those of hafd.blocks, the comment search
   -- indexes not registered yet
-  SET LOCAL ROLE NONE;
   UPDATE hafd.indexes_constraints SET status = 'missing' WHERE contexts @> ARRAY[0] AND table_name <> 'hafd.blocks';
   UPDATE hafd.indexes_constraints SET status = 'created' WHERE contexts @> ARRAY[0] AND table_name = 'hafd.blocks';
   DELETE FROM hafd.indexes_constraints WHERE index_constraint_name LIKE 'hive\_operations\_comment\_search\_%';
   SET LOCAL ROLE hafbe_owner;
   IF hive.is_instance_ready() OR hafbe_app.haf_core_indexes_created('hafd.account_operations')
+     OR hafbe_app.haf_core_indexes_created('hafd.transactions')
      OR NOT hafbe_app.haf_core_indexes_created('hafd.blocks') THEN
-    RAISE EXCEPTION 'not as in HAF''s index phase: ready %, hafd.account_operations indexes %, hafd.blocks indexes %',
+    RAISE EXCEPTION 'not as in HAF''s index phase: ready %, hafd.account_operations indexes %, hafd.transactions indexes %, hafd.blocks indexes %',
       hive.is_instance_ready(), hafbe_app.haf_core_indexes_created('hafd.account_operations'),
-      hafbe_app.haf_core_indexes_created('hafd.blocks');
+      hafbe_app.haf_core_indexes_created('hafd.transactions'), hafbe_app.haf_core_indexes_created('hafd.blocks');
   END IF;
 
   -- hafbe and the balance tracker as their massive sync leaves them
@@ -338,6 +394,9 @@ BEGIN
       hafbe_app.account_ops_count_filled(), hafbe_app.isIndexesCreated(),
       hafbe_bal.isIndexesCreated(), hafbe_bal.period_rollups_maintained();
   END IF;
+  IF pg_temp.held_unrestored_haf_tables() <> '{}' THEN
+    RAISE EXCEPTION 'the setup locked hafd tables HAF has not restored: %', pg_temp.held_unrestored_haf_tables();
+  END IF;
 
   -- caught up, far from the head: nothing
   SET LOCAL ROLE NONE;
@@ -350,7 +409,7 @@ BEGIN
   END IF;
   RAISE NOTICE 'caught up, % blocks from the estimated head: no step', hive.get_estimated_hive_head_block() - __block;
 
-  -- caught up near the head in the index phase: the steps that need no missing core index, one per call
+  -- caught up near the head in the index phase: the steps that read no unrestored table, one per call
   SET LOCAL ROLE NONE;
   UPDATE hafd.blocks SET created_at = now() WHERE num = __block;
   SET LOCAL ROLE hafbe_owner;
@@ -374,10 +433,23 @@ BEGIN
       hafbe_app.isIndexesCreated(), hive.app_is_forking('hafbe_app');
   END IF;
 
-  -- HAF restored the hafd.account_operations indexes, still in its index phase: the fill, then
-  -- hafbe's indexes, which leave the comment search indexes unregistered
+  -- HAF restored the hafd.account_operations indexes but not hafd.accounts', which the fill reads too
   SET LOCAL ROLE NONE;
   UPDATE hafd.indexes_constraints SET status = 'created' WHERE contexts @> ARRAY[0] AND table_name = 'hafd.account_operations';
+  SET LOCAL ROLE hafbe_owner;
+  IF NOT hafbe_app.haf_core_indexes_created('hafd.accounts') THEN
+    __step := hafbe_app.prepare_live_switch_idle('hafbe_app', 'hafbe_bal');
+    IF __step IS NOT NULL THEN
+      RAISE EXCEPTION 'with hafd.accounts not restored prepare_live_switch_idle() did %', __step;
+    END IF;
+  ELSE
+    RAISE NOTICE 'hafd.accounts has no core index of its own: the fill''s wait for it is not checked';
+  END IF;
+
+  -- and those of hafd.accounts, still in its index phase: the fill, then hafbe's indexes, which
+  -- leave the comment search indexes unregistered
+  SET LOCAL ROLE NONE;
+  UPDATE hafd.indexes_constraints SET status = 'created' WHERE contexts @> ARRAY[0] AND table_name = 'hafd.accounts';
   SET LOCAL ROLE hafbe_owner;
   __steps := '{}';
   LOOP
@@ -386,7 +458,7 @@ BEGIN
     __steps := __steps || __step;
   END LOOP;
   IF __steps IS DISTINCT FROM ARRAY['fill_account_ops_count_ahead', 'create_hafbe_indexes'] THEN
-    RAISE EXCEPTION 'with hafd.account_operations indexed prepare_live_switch_idle() did %, not the fill then hafbe''s indexes', __steps;
+    RAISE EXCEPTION 'with hafd.account_operations and hafd.accounts indexed prepare_live_switch_idle() did %, not the fill then hafbe''s indexes', __steps;
   END IF;
   IF NOT hafbe_app.account_ops_count_filled() OR NOT hafbe_app.isIndexesCreated() OR hive.is_instance_ready() THEN
     RAISE EXCEPTION 'after the fill and hafbe''s indexes: filled %, indexes %, HAF ready %',
@@ -395,7 +467,32 @@ BEGIN
   IF EXISTS (SELECT 1 FROM hafd.indexes_constraints WHERE index_constraint_name LIKE 'hive\_operations\_comment\_search\_%') THEN
     RAISE EXCEPTION 'create_hafbe_indexes() registered the comment search indexes in HAF''s index phase';
   END IF;
-  RAISE NOTICE 'hafd.account_operations indexed: %', __steps;
+  RAISE NOTICE 'hafd.account_operations and hafd.accounts indexed: %', __steps;
+
+  -- every step ran in this transaction, so it still holds whatever they locked
+  IF pg_temp.held_unrestored_haf_tables() <> '{}' THEN
+    RAISE EXCEPTION 'the steps locked hafd tables HAF has not restored: %', pg_temp.held_unrestored_haf_tables();
+  END IF;
+  SELECT a.pid INTO __restore
+  FROM pg_stat_activity a
+  WHERE a.application_name = 'live_switch_test_restore' AND a.datname = current_database();
+  IF __restore IS NULL THEN
+    RAISE NOTICE 'no concurrent ACCESS EXCLUSIVE request on hafd.transactions to check (run_test.sh starts one)';
+  ELSE
+    IF pg_backend_pid() = ANY(pg_blocking_pids(__restore)) THEN
+      RAISE EXCEPTION 'the steps block the pending ACCESS EXCLUSIVE request on hafd.transactions';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = __restore AND l.relation = 'hafd.transactions'::regclass
+                     AND l.mode = 'AccessExclusiveLock' AND NOT l.granted) THEN
+      RAISE EXCEPTION 'the concurrent ACCESS EXCLUSIVE request on hafd.transactions was not pending through the steps';
+    END IF;
+    RAISE NOTICE 'the steps left the pending ACCESS EXCLUSIVE request on hafd.transactions blocked only by %',
+      pg_blocking_pids(__restore);
+    -- HAF ready below reads every table
+    SET LOCAL ROLE NONE;
+    PERFORM pg_cancel_backend(__restore);
+    SET LOCAL ROLE hafbe_owner;
+  END IF;
 
   -- HAF ready: create_hafbe_indexes() (as from the first LIVE block's
   -- register_comment_search_indexes()) registers them
