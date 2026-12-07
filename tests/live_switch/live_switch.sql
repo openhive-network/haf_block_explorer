@@ -9,11 +9,15 @@
 --      gives every account the count a fill at the context's block gives;
 --   4. a second finalize_account_ops_count() (the first LIVE block's) changes nothing;
 --   5. with the balance tracker (hafbe_bal) put back as its massive sync leaves it (app indexes
---      dropped through HAF, rollups empty and not backfilled), prepare_live_switch_step() does its
---      finalize_massive_sync_before_forking() in one call and its
---      finalize_massive_sync_restore_indexes() in the next, which leave the rollups backfilled and
---      maintained, the indexes restored and both contexts non-forking; a further step and both
---      balance tracker steps called again change no rollup row;
+--      dropped through HAF, rollups empty and not backfilled) and its rollup chunk size a third of
+--      account_balance_history, prepare_live_switch_step() does one chunk of its
+--      finalize_massive_sync_before_forking_step() per call, named by its phase: the two key-order
+--      rewrites, several balance rollup chunks, the savings ones and the freeze, of which only the
+--      last turns period_rollups_maintained() true; a balance rollup chunk rolled back leaves the
+--      progress as it was and the next call redoes it; then its finalize_massive_sync_restore_indexes()
+--      in the next call, which leave the rollups backfilled and maintained, the indexes restored and
+--      both contexts non-forking; a further step and both balance tracker steps called again change
+--      no rollup row;
 --   6. then, on a HAF with hive.app_create_rowid_index, prepare_live_switch_step() with a zero rowid
 --      budget builds the hive_rowid index of exactly one registered table of hafbe_app or hafbe_bal,
 --      the largest left; with an hour's budget it builds all the rest in one call, largest first
@@ -25,7 +29,7 @@
 --   9. then, the above rolled back to a savepoint so that this transaction holds no lock of it, with
 --      hafbe and the balance tracker as their massive sync leaves them and HAF in its index phase
 --      (not ready, only hafd.blocks' core indexes restored), nothing far from the head, and near it,
---      one step per call, the balance tracker's two steps and the rowid indexes, but not the
+--      one step per call, the balance tracker's finalize chunks, its index restore and the rowid indexes, but not the
 --      account_ops_count fill nor hafbe's indexes; once HAF restored the hafd.account_operations
 --      indexes, still none of those two, as the fill reads hafd.accounts too; once it restored
 --      those, those two, without registering the comment search indexes, which
@@ -51,6 +55,21 @@ RETURNS TEXT[] LANGUAGE sql STABLE AS $f$
   WHERE l.pid = pg_backend_pid() AND l.locktype = 'relation'
     AND c.relnamespace = 'hafd'::regnamespace AND c.relkind IN ('r', 'p')
     AND NOT hafbe_app.haf_core_indexes_created(format('hafd.%I', c.relname))
+$f$;
+
+-- several balance rollup chunks (each ends at an account boundary, so at least this many rows)
+SELECT set_config('custom.btracker_rollup_backfill_chunk_rows',
+  (SELECT count(*) / 3 + 1 FROM hafbe_bal.account_balance_history)::TEXT, true);
+
+-- whether _steps are the balance tracker's finalize chunks, in order, then its index restore
+CREATE FUNCTION pg_temp.is_finalize_chunks_then_restore(_steps TEXT[])
+RETURNS BOOLEAN LANGUAGE sql IMMUTABLE AS $f$
+  SELECT array_to_string(_steps, '|') ~ format(
+    '^%1$s order_balance_history %2$s\|%1$s order_savings_history %2$s'
+    '\|%1$s balance_rollups after account -1 %2$s(\|%1$s balance_rollups after account \d+ %2$s)+'
+    '\|%1$s saving_rollups after account -1 %2$s(\|%1$s saving_rollups after account \d+ %2$s)*'
+    '\|%1$s freeze %2$s\|finalize_massive_sync_restore_indexes %2$s$',
+    'finalize_massive_sync_before_forking_step', '\(balance tracker\)')
 $f$;
 
 SAVEPOINT before_index_phase;
@@ -175,6 +194,9 @@ DECLARE
   __sizes  BIGINT[];
   __built  TEXT[];
   __built_sizes BIGINT[];
+  __maintained BOOLEAN[] := '{}';
+  __next  TEXT;
+  __rolled_back TEXT;
 BEGIN
   IF hive.app_is_forking('hafbe_app') THEN
     RETURN;
@@ -196,19 +218,47 @@ BEGIN
   END IF;
 
   LOOP
+    -- the first balance rollup chunk, rolled back as a failed one: the next call redoes it
+    IF __rolled_back IS NULL AND __steps[cardinality(__steps)] LIKE '% order_savings_history %' THEN
+      __next := hafbe_app.finalize_step_name('hafbe_bal');
+      BEGIN
+        __rolled_back := hafbe_app.prepare_live_switch_step(__block, 'hafbe_bal', INTERVAL '0');
+        RAISE SQLSTATE 'LS001';
+      EXCEPTION WHEN SQLSTATE 'LS001' THEN
+        NULL;
+      END;
+      IF __rolled_back IS DISTINCT FROM __next OR hafbe_app.finalize_step_name('hafbe_bal') <> __next
+         OR EXISTS (SELECT FROM hafbe_bal.balance_history_by_day) THEN
+        RAISE EXCEPTION 'a rolled back chunk % (next %) left the next step %, balance day rows %',
+          __rolled_back, __next, hafbe_app.finalize_step_name('hafbe_bal'),
+          (SELECT count(*) FROM hafbe_bal.balance_history_by_day);
+      END IF;
+    END IF;
     __step := hafbe_app.prepare_live_switch_step(__block, 'hafbe_bal', INTERVAL '0');
-    EXIT WHEN __step IS NULL OR __step LIKE 'rowid indexes:%' OR cardinality(__steps) > 4;
+    EXIT WHEN __step IS NULL OR __step LIKE 'rowid indexes:%' OR cardinality(__steps) > 100;
     __steps := __steps || __step;
+    __maintained := __maintained || hafbe_bal.period_rollups_maintained();
+    RAISE NOTICE 'step %: %, rollups maintained %', cardinality(__steps), __step, hafbe_bal.period_rollups_maintained();
   END LOOP;
   IF __step LIKE 'rowid indexes:%' THEN
     __rowid_steps := 1;
     RAISE NOTICE 'first rowid index step: %', __step;
   END IF;
   -- the sync leaves hafbe's own steps done, though the indexes may be left to here
-  IF array_remove(__steps, 'create_hafbe_indexes') IS DISTINCT FROM ARRAY[
-       'finalize_massive_sync_before_forking (balance tracker)',
-       'finalize_massive_sync_restore_indexes (balance tracker)'] THEN
-    RAISE EXCEPTION 'prepare_live_switch_step() did %, not the balance tracker''s two steps one per call', __steps;
+  IF __steps[1] = 'create_hafbe_indexes' THEN
+    __steps := __steps[2:];
+    __maintained := __maintained[2:];
+  END IF;
+  IF NOT pg_temp.is_finalize_chunks_then_restore(__steps) THEN
+    RAISE EXCEPTION 'prepare_live_switch_step() did %, not the balance tracker''s finalize chunks then its index restore, one per call', __steps;
+  END IF;
+  -- true from the freeze chunk on (it and the index restore), false before
+  IF __maintained IS DISTINCT FROM array_fill(false, ARRAY[cardinality(__steps) - 2]) || ARRAY[true, true] THEN
+    RAISE EXCEPTION 'period_rollups_maintained() after the steps % was %, not true only from the last chunk on',
+      __steps, __maintained;
+  END IF;
+  IF __rolled_back IS NULL THEN
+    RAISE EXCEPTION 'no balance rollup chunk was rolled back';
   END IF;
   IF NOT hafbe_bal.period_rollups_maintained() OR NOT hafbe_bal.isIndexesCreated()
      OR hive.app_is_forking('hafbe_bal') OR hive.app_is_forking('hafbe_app') THEN
@@ -217,7 +267,7 @@ BEGIN
       hive.app_is_forking('hafbe_bal'), hive.app_is_forking('hafbe_app');
   END IF;
   IF NOT EXISTS (SELECT FROM hafbe_bal.balance_history_by_day) THEN
-    RAISE EXCEPTION 'finalize_massive_sync_before_forking() backfilled no balance_history_by_day row';
+    RAISE EXCEPTION 'finalize_massive_sync_before_forking_step() backfilled no balance_history_by_day row';
   END IF;
   __counts := pg_temp.rollup_counts();
   RAISE NOTICE 'balance tracker steps done: %', __counts;
@@ -344,6 +394,7 @@ DECLARE
   __steps TEXT[] := '{}';
   __step  TEXT;
   __restore INT;
+  __restored_at INT;
 BEGIN
   IF hive.app_is_forking('hafbe_app') THEN
     RETURN;
@@ -419,11 +470,10 @@ BEGIN
     __steps := __steps || __step;
   END LOOP;
   RAISE NOTICE 'index phase: %', __steps;
-  IF __steps[1:2] IS DISTINCT FROM ARRAY[
-       'finalize_massive_sync_before_forking (balance tracker)',
-       'finalize_massive_sync_restore_indexes (balance tracker)']
-     OR EXISTS (SELECT 1 FROM unnest(__steps[3:]) s WHERE s NOT LIKE 'rowid indexes:%') THEN
-    RAISE EXCEPTION 'in the index phase prepare_live_switch_idle() did %, not the balance tracker''s two steps then rowid indexes', __steps;
+  __restored_at := array_position(__steps, 'finalize_massive_sync_restore_indexes (balance tracker)');
+  IF __restored_at IS NULL OR NOT pg_temp.is_finalize_chunks_then_restore(__steps[:__restored_at])
+     OR EXISTS (SELECT 1 FROM unnest(__steps[__restored_at + 1:]) s WHERE s NOT LIKE 'rowid indexes:%') THEN
+    RAISE EXCEPTION 'in the index phase prepare_live_switch_idle() did %, not the balance tracker''s finalize chunks and index restore then rowid indexes', __steps;
   END IF;
   IF NOT hafbe_bal.period_rollups_maintained() OR NOT hafbe_bal.isIndexesCreated()
      OR hafbe_app.account_ops_count_filled() OR hafbe_app.isIndexesCreated()
