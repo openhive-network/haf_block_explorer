@@ -236,6 +236,16 @@ the stage (it was read); a single block, a range the stage does not cover and a 
 operation type must give the counts of `operations_view` without reading the stage. Everything is
 rolled back; the role must be able to create functions in schema `hive`.
 
+### Comment Operations Plan Test
+`tests/comment_operations_plan/run_test.sh` (CI job `regression-test`, as `haf_admin`; AIDEV's
+`regression` step as its `comment_operations_plan` case) takes the queries of
+`hafbe_backend.get_comment_operations` and `get_comment_operations_count` from their installed
+bodies, prepares them with their plpgsql variables as parameters and EXPLAINs them (no ANALYZE)
+with `plan_cache_mode = force_generic_plan`: each plan must read
+`hive_operations_comment_search_permlink_author`. It fails when that index is not built. The 5M
+CI data does not make the planner prefer the backward `pk_hive_operations` scan mainnet showed,
+so it guards the partial-index predicate, not the `MATERIALIZED` CTE. Nothing is changed.
+
 ### Live Switch Test
 `tests/live_switch/run_test.sh` (CI job `regression-test`, as `haf_admin`; AIDEV's `regression`
 step as its `live_switch` case) runs, on the synced context before it goes LIVE (skipped once it

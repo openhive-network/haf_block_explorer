@@ -27,6 +27,10 @@ SET ROLE hafbe_owner;
  *
  * NOTE: Uses enable_hashjoin = OFF to force nested loop joins which
  * perform better for this specific query pattern.
+ *
+ * NOTE: The literal op_type_id list repeats the partial-index predicate of
+ * hive_operations_comment_search_permlink_author, so the planner can prove it
+ * and use the index also in a generic plan, where _operation_types is unknown.
  */
 CREATE OR REPLACE FUNCTION hafbe_backend.get_comment_operations(
     _author          TEXT,
@@ -48,18 +52,20 @@ BEGIN
   RETURN QUERY
     /*
      * =========================================================================
-     * CTE: operation_range
+     * CTE: matching_operations
      * =========================================================================
-     * PURPOSE: Find all operations matching the author/permlink with pagination.
+     * PURPOSE: Find all operations matching the author/permlink.
      *
      * Filters by:
      *   - Operation type (must be in provided array)
      *   - Author field in operation body
      *   - Permlink field in operation body
      *
-     * Applies pagination BEFORE joining for efficiency.
+     * MATERIALIZED keeps the ORDER BY ... LIMIT below out of this scan: with
+     * it the planner, overestimating the matches, walks pk_hive_operations
+     * backwards over the whole table instead of using the comment-search index.
      */
-    WITH operation_range AS (
+    WITH matching_operations AS MATERIALIZED (
       SELECT
         ov.block_num,
         ov.id,
@@ -70,11 +76,31 @@ BEGIN
       FROM hive.operations_view ov
       WHERE
         ov.op_type_id = ANY(_operation_types) AND
+        ov.op_type_id = ANY('{0,1,17,19,51,52,53,61,63,72,73}'::INT[]) AND
         ov.body_value ->> 'author' = _author AND
         ov.body_value ->> 'permlink' = _permlink
+    ),
+
+    /*
+     * =========================================================================
+     * CTE: operation_range
+     * =========================================================================
+     * PURPOSE: Paginate the matching operations.
+     *
+     * Applies pagination BEFORE joining for efficiency.
+     */
+    operation_range AS (
+      SELECT
+        mo.block_num,
+        mo.id,
+        mo.body,
+        mo.op_pos,
+        mo.trx_in_block,
+        mo.op_type_id
+      FROM matching_operations mo
       ORDER BY
-        (CASE WHEN _order_is = 'desc' THEN ov.id ELSE NULL END) DESC,
-        (CASE WHEN _order_is = 'asc' THEN ov.id ELSE NULL END) ASC
+        (CASE WHEN _order_is = 'desc' THEN mo.id ELSE NULL END) DESC,
+        (CASE WHEN _order_is = 'asc' THEN mo.id ELSE NULL END) ASC
       OFFSET __offset
       LIMIT _page_size
     ),
@@ -154,7 +180,9 @@ $$;
  *
  * RETURNS: Total count of matching operations
  *
- * NOTE: Uses same filtering logic as get_comment_operations for consistency.
+ * NOTE: Uses same filtering logic as get_comment_operations for consistency,
+ * including the literal partial-index predicate that keeps the comment-search
+ * index usable in a generic plan.
  */
 CREATE OR REPLACE FUNCTION hafbe_backend.get_comment_operations_count(
     _author          TEXT,
@@ -172,6 +200,7 @@ BEGIN
     FROM hive.operations_view ov
     WHERE
       ov.op_type_id = ANY(_operation_types) AND
+      ov.op_type_id = ANY('{0,1,17,19,51,52,53,61,63,72,73}'::INT[]) AND
       ov.body_value ->> 'author' = _author AND
       ov.body_value ->> 'permlink' = _permlink
   );

@@ -150,6 +150,13 @@ Returns `hafbe_backend.account_authority`:
 
 Get operations related to a specific post/comment.
 
+The backend (`backend/endpoint_helpers/comment_operations.sql`) selects the matching operations
+in a `MATERIALIZED` CTE before it sorts and paginates them: with `ORDER BY id ... LIMIT` on the
+scan itself the planner, overestimating the matches on mainnet, walks `pk_hive_operations`
+backwards instead of `hive_operations_comment_search_permlink_author`. The page and count queries
+repeat that index's literal `op_type_id` predicate beside `_operation_types`, so it stays provable
+in plpgsql's generic plans (`tests/comment_operations_plan/`).
+
 #### Parameters
 
 | Parameter | Type | Required | Default | Description |

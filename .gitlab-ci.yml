@@ -910,6 +910,8 @@ regression-test:
     ./run_test.sh --host=${HAF_HOST}
     cd ../live_switch
     ./run_test.sh --host=${HAF_HOST}
+    cd ../comment_operations_plan
+    ./run_test.sh --host=${HAF_HOST}
 
     echo -e "\e[0Ksection_end:$(date +%s):tests\r\e[0K"
   artifacts:
