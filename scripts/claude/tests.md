@@ -233,7 +233,11 @@ then, when that HAF lacks `hive.app_attach_staged_operations` (hive/haf#561), ag
 it holding every operation of the range and the block on each side. A covered range must be
 attached once as `hafbe_app`, give the same counts, and change when an operation is taken out of
 the stage (it was read); a single block, a range the stage does not cover and a stage lacking an
-operation type must give the counts of `operations_view` without reading the stage. Everything is
+operation type must give the counts of `operations_view` without reading the stage. The double
+leaves a `pg_temp.staged_operations_<context>` view as HAF's attach does; no
+`staged_operations_hafbe_app` view may remain after a count (checked with the installed HAF too).
+An attach raising `cache lookup failed for relation` (XX000) must give the counts of
+`operations_view`; one raising another internal error must be raised. Everything is
 rolled back; the role must be able to create functions in schema `hive`.
 
 ### Comment Operations Plan Test

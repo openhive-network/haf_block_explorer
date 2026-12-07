@@ -22,6 +22,12 @@ SET ROLE hafbe_owner;
  * in the calling transaction only. NULL on a HAF without the stage, when the stage
  * leaves out any operation type (every type is counted), and when it does not cover
  * the range; the caller then scans operations_view.
+ *
+ * Also NULL, with a NOTICE, when the attach fails with "cache lookup failed for
+ * relation": the attach replaces the session's previous staged_operations_hafbe_app
+ * view, and HAF releasing the chunk under it (DROP TABLE ... CASCADE in another
+ * session) can drop that view after the attach resolved it by name. count_ops_in_range
+ * drops the view after each batch, so the attach normally finds none to replace.
  */
 CREATE OR REPLACE FUNCTION hafbe_app.haf_staged_operations(_from INT, _to INT)
 RETURNS REGCLASS
@@ -45,8 +51,17 @@ BEGIN
     RETURN NULL;
   END IF;
 
-  EXECUTE 'SELECT hive.app_attach_staged_operations($1, $2, $3)'
-  INTO __stage USING 'hafbe_app', _from, _to;
+  BEGIN
+    EXECUTE 'SELECT hive.app_attach_staged_operations($1, $2, $3)'
+    INTO __stage USING 'hafbe_app', _from, _to;
+  EXCEPTION
+    WHEN internal_error THEN
+      IF SQLERRM NOT LIKE 'cache lookup failed for relation %' THEN
+        RAISE;
+      END IF;
+      RAISE NOTICE 'hafbe: a relation of HAF''s operation stage vanished during the attach (%), blocks %..% are counted from operations_view', SQLERRM, _from, _to;
+      RETURN NULL;
+  END;
   RETURN __stage;
 END $$;
 
@@ -56,6 +71,10 @@ END $$;
  * A multi-block batch (massive sync) that HAF's operation stage covers is counted from
  * the stage, which spares a second scan of the range's operations; any other range is
  * counted from operations_view. Both give the same rows.
+ *
+ * Drops the view the attach leaves in the session (pg_temp.staged_operations_hafbe_app)
+ * once the stage is read: left in place, HAF releasing its chunk would drop it under the
+ * next batch's attach. The attach's locks on the chunks stay held until the transaction ends.
  */
 CREATE OR REPLACE FUNCTION hafbe_app.count_ops_in_range(_from INT, _to INT)
 RETURNS TABLE(block_num INT, op_type_id SMALLINT, op_count BIGINT)
@@ -79,16 +98,20 @@ BEGIN
        WHERE so.block_num BETWEEN $1 AND $2
        GROUP BY so.block_num, so.op_type_id', __stage)
     USING _from, _to;
-    RETURN;
+  ELSE
+    RETURN QUERY
+    SELECT ov.block_num, ov.op_type_id, COUNT(*) AS op_count
+    FROM hafbe_app.operations_view ov
+    WHERE ov.block_num BETWEEN _from AND _to
+      AND ov.id >= hafd.operation_id(_from, 0)
+      AND ov.id <  hafd.operation_id(_to + 1, 0)
+    GROUP BY ov.block_num, ov.op_type_id;
   END IF;
 
-  RETURN QUERY
-  SELECT ov.block_num, ov.op_type_id, COUNT(*) AS op_count
-  FROM hafbe_app.operations_view ov
-  WHERE ov.block_num BETWEEN _from AND _to
-    AND ov.id >= hafd.operation_id(_from, 0)
-    AND ov.id <  hafd.operation_id(_to + 1, 0)
-  GROUP BY ov.block_num, ov.op_type_id;
+  -- Checked first so the operations_view path logs no "does not exist" NOTICE.
+  IF to_regclass('pg_temp.staged_operations_hafbe_app') IS NOT NULL THEN
+    DROP VIEW IF EXISTS pg_temp.staged_operations_hafbe_app;
+  END IF;
 END $$;
 
 CREATE OR REPLACE FUNCTION hafbe_app.process_block_operations(_from INT, _to INT)
