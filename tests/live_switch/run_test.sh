@@ -4,9 +4,10 @@
 # =============================================================================
 #
 # Runs live_switch.sql against a database with hafbe synced and not LIVE yet, as
-# a role that may act as hafbe_owner: the work that ends the massive sync, as
-# hafbe_app.prepare_live_switch() runs it in the last massive iterations. Each step
-# logs its duration. Everything it changes is rolled back.
+# a role that may act as hafbe_owner and update hafd tables (haf_admin): the work that
+# ends the massive sync, as hafbe_app.prepare_live_switch() runs it in the last massive
+# iterations and while hafbe waits for HAF's index phase. Each step logs its duration.
+# Everything it changes is rolled back.
 #
 # EXIT CODES:
 #   0 - Passed

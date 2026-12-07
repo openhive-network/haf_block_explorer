@@ -18,8 +18,16 @@
 --      budget builds the hive_rowid index of exactly one registered table of hafbe_app or hafbe_bal,
 --      the largest left; with an hour's budget it builds all the rest in one call, largest first
 --      (by size before the call), and then does nothing; on an older HAF it does nothing
---      (set_forking builds them).
--- Each step logs its duration. Skipped on a forking context. Everything is rolled back.
+--      (set_forking builds them);
+--   7. prepare_live_switch_idle() (hafbe caught up with HAF and waiting, made the estimated head):
+--      with every step done, nothing; with hafbe and the balance tracker as their massive sync leaves
+--      them and HAF in its index phase (not ready, only hafd.blocks' core indexes restored), nothing
+--      far from the head, and near it, one step per call, the balance tracker's two steps and the
+--      rowid indexes, but not the account_ops_count fill nor hafbe's indexes; once HAF restored the
+--      hafd.account_operations indexes, those two, without registering the comment search indexes,
+--      which create_hafbe_indexes() registers once HAF is ready.
+-- Runs as a role that may update hafd tables (haf_admin). Each step logs its duration. Skipped on a
+-- forking context. Everything is rolled back.
 
 \set ON_ERROR_STOP on
 
@@ -260,6 +268,144 @@ BEGIN
     RAISE EXCEPTION 'building the rowid indexes switched a context to forking';
   END IF;
   RAISE NOTICE 'rowid index steps: %', __rowid_steps;
+END
+$$;
+
+-- hafbe caught up with HAF's last irreversible block and waiting (prepare_live_switch_idle()), as
+-- after a replay while HAF restores its indexes.
+DO $$
+DECLARE
+  __block CONSTANT INT := hive.app_get_current_block_num('hafbe_app');
+  __steps TEXT[] := '{}';
+  __step  TEXT;
+BEGIN
+  IF hive.app_is_forking('hafbe_app') THEN
+    RETURN;
+  END IF;
+
+  -- HAF's last irreversible block is hafbe's, made the estimated chain head
+  SET LOCAL ROLE NONE;
+  IF NOT (has_table_privilege('hafd.hive_state', 'UPDATE') AND has_table_privilege('hafd.blocks', 'UPDATE')
+          AND has_table_privilege('hafd.indexes_constraints', 'UPDATE')
+          AND has_table_privilege('hafd.indexes_constraints', 'DELETE')) THEN
+    RAISE NOTICE 'SKIPPED prepare_live_switch_idle(): % may not update the hafd tables that fake HAF''s index phase', current_user;
+    RETURN;
+  END IF;
+  UPDATE hafd.hive_state SET consistent_block = __block;
+  UPDATE hafd.blocks SET created_at = now() WHERE num = __block;
+  SET LOCAL ROLE hafbe_owner;
+  IF NOT hafbe_app.is_near_head(__block) THEN
+    RAISE EXCEPTION 'block % is not near the estimated head %', __block, hive.get_estimated_hive_head_block();
+  END IF;
+
+  -- every step done by the blocks above: nothing left, as for the first LIVE block
+  __step := hafbe_app.prepare_live_switch_idle('hafbe_app', 'hafbe_bal');
+  IF __step IS NOT NULL THEN
+    RAISE EXCEPTION 'prepare_live_switch_idle() did % with every step done', __step;
+  END IF;
+
+  -- HAF's index phase: no core index restored but those of hafd.blocks, the comment search
+  -- indexes not registered yet
+  SET LOCAL ROLE NONE;
+  UPDATE hafd.indexes_constraints SET status = 'missing' WHERE contexts @> ARRAY[0] AND table_name <> 'hafd.blocks';
+  UPDATE hafd.indexes_constraints SET status = 'created' WHERE contexts @> ARRAY[0] AND table_name = 'hafd.blocks';
+  DELETE FROM hafd.indexes_constraints WHERE index_constraint_name LIKE 'hive\_operations\_comment\_search\_%';
+  SET LOCAL ROLE hafbe_owner;
+  IF hive.is_instance_ready() OR hafbe_app.haf_core_indexes_created('hafd.account_operations')
+     OR NOT hafbe_app.haf_core_indexes_created('hafd.blocks') THEN
+    RAISE EXCEPTION 'not as in HAF''s index phase: ready %, hafd.account_operations indexes %, hafd.blocks indexes %',
+      hive.is_instance_ready(), hafbe_app.haf_core_indexes_created('hafd.account_operations'),
+      hafbe_app.haf_core_indexes_created('hafd.blocks');
+  END IF;
+
+  -- hafbe and the balance tracker as their massive sync leaves them
+  DELETE FROM hafbe_app.account_ops_count;
+  DELETE FROM hafbe_app.account_ops_count_kept;
+  DROP INDEX hafbe_app.account_proxies_history_source_op;
+  SET LOCAL ROLE btracker_owner;
+  IF hafbe_bal.isIndexesCreated() THEN
+    PERFORM hive.app_save_and_drop_indexes('hafbe_bal');
+  END IF;
+  DELETE FROM hafbe_bal.period_rollups_backfilled;
+  DELETE FROM hafbe_bal.balance_history_by_day;
+  DELETE FROM hafbe_bal.balance_history_by_month;
+  DELETE FROM hafbe_bal.saving_history_by_day;
+  DELETE FROM hafbe_bal.saving_history_by_month;
+  SET LOCAL ROLE hafbe_owner;
+  IF hafbe_app.account_ops_count_filled() OR hafbe_app.isIndexesCreated()
+     OR hafbe_bal.isIndexesCreated() OR hafbe_bal.period_rollups_maintained() THEN
+    RAISE EXCEPTION 'not as the massive sync leaves it: account_ops_count filled %, hafbe indexes %, hafbe_bal indexes %, rollups maintained %',
+      hafbe_app.account_ops_count_filled(), hafbe_app.isIndexesCreated(),
+      hafbe_bal.isIndexesCreated(), hafbe_bal.period_rollups_maintained();
+  END IF;
+
+  -- caught up, far from the head: nothing
+  SET LOCAL ROLE NONE;
+  UPDATE hafd.blocks SET created_at = now() - INTERVAL '1 year' WHERE num = __block;
+  SET LOCAL ROLE hafbe_owner;
+  __step := hafbe_app.prepare_live_switch_idle('hafbe_app', 'hafbe_bal');
+  IF __step IS NOT NULL OR hafbe_bal.period_rollups_maintained() THEN
+    RAISE EXCEPTION 'prepare_live_switch_idle() did % % blocks from the estimated head',
+      __step, hive.get_estimated_hive_head_block() - __block;
+  END IF;
+  RAISE NOTICE 'caught up, % blocks from the estimated head: no step', hive.get_estimated_hive_head_block() - __block;
+
+  -- caught up near the head in the index phase: the steps that need no missing core index, one per call
+  SET LOCAL ROLE NONE;
+  UPDATE hafd.blocks SET created_at = now() WHERE num = __block;
+  SET LOCAL ROLE hafbe_owner;
+  LOOP
+    __step := hafbe_app.prepare_live_switch_idle('hafbe_app', 'hafbe_bal');
+    EXIT WHEN __step IS NULL OR cardinality(__steps) > 100;
+    __steps := __steps || __step;
+  END LOOP;
+  RAISE NOTICE 'index phase: %', __steps;
+  IF __steps[1:2] IS DISTINCT FROM ARRAY[
+       'finalize_massive_sync_before_forking (balance tracker)',
+       'finalize_massive_sync_restore_indexes (balance tracker)']
+     OR EXISTS (SELECT 1 FROM unnest(__steps[3:]) s WHERE s NOT LIKE 'rowid indexes:%') THEN
+    RAISE EXCEPTION 'in the index phase prepare_live_switch_idle() did %, not the balance tracker''s two steps then rowid indexes', __steps;
+  END IF;
+  IF NOT hafbe_bal.period_rollups_maintained() OR NOT hafbe_bal.isIndexesCreated()
+     OR hafbe_app.account_ops_count_filled() OR hafbe_app.isIndexesCreated()
+     OR hive.app_is_forking('hafbe_bal') OR hive.app_is_forking('hafbe_app') THEN
+    RAISE EXCEPTION 'after the index phase steps: rollups maintained %, hafbe_bal indexes %, account_ops_count filled %, hafbe indexes %, forking %',
+      hafbe_bal.period_rollups_maintained(), hafbe_bal.isIndexesCreated(), hafbe_app.account_ops_count_filled(),
+      hafbe_app.isIndexesCreated(), hive.app_is_forking('hafbe_app');
+  END IF;
+
+  -- HAF restored the hafd.account_operations indexes, still in its index phase: the fill, then
+  -- hafbe's indexes, which leave the comment search indexes unregistered
+  SET LOCAL ROLE NONE;
+  UPDATE hafd.indexes_constraints SET status = 'created' WHERE contexts @> ARRAY[0] AND table_name = 'hafd.account_operations';
+  SET LOCAL ROLE hafbe_owner;
+  __steps := '{}';
+  LOOP
+    __step := hafbe_app.prepare_live_switch_idle('hafbe_app', 'hafbe_bal');
+    EXIT WHEN __step IS NULL OR cardinality(__steps) > 100;
+    __steps := __steps || __step;
+  END LOOP;
+  IF __steps IS DISTINCT FROM ARRAY['fill_account_ops_count_ahead', 'create_hafbe_indexes'] THEN
+    RAISE EXCEPTION 'with hafd.account_operations indexed prepare_live_switch_idle() did %, not the fill then hafbe''s indexes', __steps;
+  END IF;
+  IF NOT hafbe_app.account_ops_count_filled() OR NOT hafbe_app.isIndexesCreated() OR hive.is_instance_ready() THEN
+    RAISE EXCEPTION 'after the fill and hafbe''s indexes: filled %, indexes %, HAF ready %',
+      hafbe_app.account_ops_count_filled(), hafbe_app.isIndexesCreated(), hive.is_instance_ready();
+  END IF;
+  IF EXISTS (SELECT 1 FROM hafd.indexes_constraints WHERE index_constraint_name LIKE 'hive\_operations\_comment\_search\_%') THEN
+    RAISE EXCEPTION 'create_hafbe_indexes() registered the comment search indexes in HAF''s index phase';
+  END IF;
+  RAISE NOTICE 'hafd.account_operations indexed: %', __steps;
+
+  -- HAF ready: create_hafbe_indexes() (as from the first LIVE block's
+  -- register_comment_search_indexes()) registers them
+  SET LOCAL ROLE NONE;
+  UPDATE hafd.indexes_constraints SET status = 'created' WHERE contexts @> ARRAY[0];
+  SET LOCAL ROLE hafbe_owner;
+  PERFORM hafbe_app.create_hafbe_indexes();
+  IF (SELECT count(*) FROM hafd.indexes_constraints WHERE index_constraint_name LIKE 'hive\_operations\_comment\_search\_%') <> 3 THEN
+    RAISE EXCEPTION 'create_hafbe_indexes() on a ready HAF did not register the three comment search indexes';
+  END IF;
 END
 $$;
 

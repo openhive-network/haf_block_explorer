@@ -99,8 +99,9 @@ $$;
  * the initial massive sync this one pass per account replaces decoding every
  * operation of the chain. It runs before the switch to forking so that HAF's
  * rewind triggers do not copy a row per account into the shadow table (haf#346):
- * in one of the last massive iterations (fill_account_ops_count_ahead() from
- * hafbe_app.prepare_live_switch()), else on the first LIVE block. A no-op once
+ * in one of the last massive iterations or while hafbe waits for HAF
+ * (fill_account_ops_count_ahead() from hafbe_app.prepare_live_switch(), once
+ * the indexes below exist), else on the first LIVE block. A no-op once
  * account_ops_count_filled().
  *
  * The only block-processing step that reads hafd.account_operations. When the
