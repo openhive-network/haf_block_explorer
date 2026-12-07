@@ -98,8 +98,8 @@ Maintained by `db/process_account_ops_count.sql`:
   index (`account_ops_counts_until()`; through the context's
   `account_operations_view` the planner sorts all of an account's rows instead, so
   the bound must be an irreversible block). `prepare_live_switch()` calls it through
-  `fill_account_ops_count_ahead()` in one of the last massive iterations, up to that
-  range's last block, so the later massive ranges and the LIVE blocks are added to
+  `fill_account_ops_count_ahead()` while hafbe waits for HAF near the head, up to the
+  context's block, so the later massive ranges and the LIVE blocks are added to
   it; else `log_and_process_blocks()`
   calls it on the first LIVE block, before `hive.app_context_set_forking()` (as the
   balance tracker's finalization: no shadow rows), up to the block before; and

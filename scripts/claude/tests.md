@@ -267,16 +267,24 @@ and both balance tracker steps called again must change no rollup row. Then, on 
 `hive.app_create_rowid_index`, a step with a zero rowid budget must build the `hive_rowid` index
 of exactly one registered table of `hafbe_app` or `hafbe_bal`, the largest left, and a step with
 an hour's budget all the rest in one call, largest first (sizes before the call, creation order by
-index oid), then a further step nothing, both contexts still non-forking; on an older HAF it must do nothing. Last,
+index oid), then a further step nothing, both contexts still non-forking; on an older HAF it must do nothing. `log_and_process_blocks()` must call no step (no step inside a block range's transaction). Then
 `prepare_live_switch_idle()`, with HAF's last irreversible block set to the context's and made the
 estimated head (`hafd.hive_state`, `hafd.blocks.created_at`): with every step done it must do
-nothing; with hafbe (account_ops_count emptied, `account_proxies_history_source_op` dropped) and
+nothing. Last, after a rollback to a savepoint taken before all of the above (so that the
+transaction holds none of its locks), with hafbe (account_ops_count emptied, `account_proxies_history_source_op` dropped) and
 `hafbe_bal` put back as the massive sync leaves them and HAF in its index phase (every core index
 `missing` but `hafd.blocks`', comment search registrations deleted) it must do nothing far from the
 head, and near it, one step per call, the balance tracker's two steps then only rowid index steps;
-once the `hafd.account_operations` indexes are `created`, the fill then `create_hafbe_indexes()`,
+once the `hafd.account_operations` indexes are `created`, still nothing (the fill reads
+`hafd.accounts` too), and once those of `hafd.accounts` are, the fill then `create_hafbe_indexes()`,
 without registering the comment search indexes, which `create_hafbe_indexes()` registers once HAF
-is ready; this part is skipped with a NOTICE when the role may not update those `hafd` tables. It logs each step's duration. Everything is rolled back; the role must be able to update
+is ready; the transaction must then hold no lock on a `hafd` table whose core indexes are not `created`
+(`pg_locks`). Meanwhile `run_test.sh` keeps a session reading `hafd.transactions` (`ACCESS SHARE`)
+and another with an `ACCESS EXCLUSIVE` request on it pending behind the first, as HAF's restore of
+its primary key behind a block range: with `lock_timeout` 60 s a step that read the table would
+fail, and the request must be blocked by the reader only (`pg_blocking_pids`), after which the test
+cancels it (skipped when the role may not lock the table so). This part is skipped with a NOTICE
+when the role may not update those `hafd` tables. It logs each step's duration. Everything is rolled back; the role must be able to update
 `hafd` tables (`haf_admin`) and be a member of `hafbe_owner` (which is a member of `btracker_owner`). The switch itself (`hive.app_context_set_forking`) needs a HAF at the chain head and
 is not run here: its steps' durations are the `[LIVE SWITCH]` NOTICEs of the block processor.
 

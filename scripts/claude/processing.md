@@ -108,8 +108,8 @@ policy nothing changes.
   (`hafd.accounts` indexes: still `defer` on HAF develop 78c84a95; haf#381 moves
   them to `keep`, hafbe does not wait for them).
 - **`hafd.account_operations`** is read only by `finalize_account_ops_count()`, in
-  `prepare_live_switch()` (only once `haf_core_indexes_created('hafd.account_operations')`,
-  a non-blocking `hive.are_core_indexes_created()`) or at the first
+  `prepare_live_switch()` (only once `haf_tables_restored()` holds for it and the
+  `accounts_view`, a non-blocking `hive.are_core_indexes_created()` per table) or at the first
   LIVE block (and from `create_hafbe_indexes()`). It calls
   `hive.wait_for_core_indexes(<group>, 'hafd.account_operations', NULL, '6 hours')`
   first: hived rebuilds that table with `CLUSTER` when the replay ends.
@@ -132,9 +132,11 @@ The work that ends the massive sync is split so that no transaction runs long:
 a long one delays going live and holds back the xmin horizon of the whole
 database (32 min and more on mainnet).
 
-- **Last massive iterations, and while hafbe waits for HAF**: `log_and_process_blocks()` calls
-  `prepare_live_switch(last_block)` after each massive range, and
-  `prepare_live_switch_idle()` calls it with the context's block while there is no range:
+- **While hafbe waits for HAF**: never inside a block range's transaction (a range reads
+  HAF's tables, and a step would keep those locks for its whole duration: on 12-07 a
+  range that ran the rollup backfill held `hafd.transactions` for over an hour and
+  blocked HAF's restore of its primary key, #240). `prepare_live_switch_idle()` calls
+  `prepare_live_switch()` with the context's block while there is no range:
   `main()` when `hive.app_next_iteration()` delivers none (committed by the next call), and,
   under `haf_app_driver.py`, which calls nothing between ranges, `process_blocks.sh`'s
   `live_switch_prep` loop beside the driver (every 30 s, at once after a step, one `psql`
@@ -151,7 +153,8 @@ database (32 min and more on mainnet).
   within 100,000 blocks of `hive.get_estimated_hive_head_block()` (`is_near_head()`;
   whether HAF is ready does not matter), it does one step per call
   (`prepare_live_switch_step()`), each committed on its own, logged at its start and with
-  its duration and whether HAF was ready:
+  its duration, the size of the schema it writes and the step's change of it, and
+  whether HAF was ready:
   `fill_account_ops_count_ahead(last_block)`, then `create_hafbe_indexes()`, then the
   balance tracker's `finalize_massive_sync_before_forking()` (rollup backfill and
   history key-order rewrite; done once its `period_rollups_maintained()`), then its
@@ -175,12 +178,22 @@ database (32 min and more on mainnet).
   a HAF without `hive.app_create_rowid_index` (hive/haf#625), or the lite schema,
   leaves the indexes to `hive.app_context_set_forking()`. It skips contexts whose
   owner the caller (`hafbe_owner`, a member of `btracker_owner`) cannot act as.
-  A step that needs a HAF core index the index phase has not restored yet does not
-  wait for it: the call goes on with the later steps and the step runs in a later
-  call. The fill and `create_hafbe_indexes()` (which calls the fill too) need
-  `hafd.account_operations`; the balance tracker's backfill joins `hafd.blocks`
-  (`haf_core_indexes_created()`, on a HAF without `hive.are_core_indexes_created`, `hive.is_instance_ready()`).
+  A step runs only while it holds no lock HAF's index phase still needs
+  (`haf_tables_restored(<what it reads>)`): every `hafd` table it reads, directly or
+  through a view (resolved through `pg_rewrite`/`pg_depend`), and every `hafd` table
+  the transaction has locked before it (`pg_locks` of the backend: the caller's checks
+  read `hafd.blocks`, `hafd.hive_state`, `hafd.contexts`) must have its core indexes
+  and PK/UNIQUE constraints restored (`haf_core_indexes_created()`,
+  `hive.are_core_indexes_created()`; on a HAF without it, `hive.is_instance_ready()`):
+  restoring a primary key takes an `ACCESS EXCLUSIVE` lock, which a step's read would
+  hold off until it commits. A step that cannot run yet does not wait: the call goes
+  on with the later steps and the step runs in a later call. The fill (and
+  `create_hafbe_indexes()` after it) reads `hafd.account_operations` and the
+  `accounts_view` (`hafd.accounts`); the balance tracker's backfill joins its
+  `blocks_view` (`hafd.blocks`); the other steps read only app tables.
   So in the index phase the balance tracker steps and the rowid indexes come first.
+  The balance tracker's backfill is one statement series in its function and runs
+  as one transaction (25+ min on mainnet); chunking it needs a balance tracker change.
   `create_hafbe_indexes()` registers the comment search indexes only once
   `hive.is_instance_ready()`, so that the index phase does not build them; the first
   LIVE block registers them otherwise.
@@ -307,9 +320,9 @@ HAFBE delegates some processing to integrated submodules:
 - **Called via**: `btracker_process_blocks()` in `log_and_process_blocks()`
 - **Purpose**: Account balances (HIVE, HBD, VESTS, savings, delegations)
 - **Schema**: `hafbe_bal`
-- **Finalization**: in the last massive iterations and while hafbe waits for HAF, `prepare_live_switch()` runs btracker's
+- **Finalization**: while hafbe waits for HAF, `prepare_live_switch()` runs btracker's
   `finalize_massive_sync_before_forking()` and `finalize_massive_sync_restore_indexes()`, one
-  per iteration (see "Switch to LIVE"); else, on the first LIVE block, `log_and_process_blocks()` calls
+  per transaction (see "Switch to LIVE"); else, on the first LIVE block, `log_and_process_blocks()` calls
   btracker's `finalize_massive_sync_before_forking()` before switching both
   contexts to forking. Besides backfilling the rollups, it sets the history
   tables back to LOGGED and queues one `'freeze'` vacuum request

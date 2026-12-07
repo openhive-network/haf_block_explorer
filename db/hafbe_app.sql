@@ -906,8 +906,8 @@ BEGIN
     -- tables for the rewrite. Catch-ups are short and autovacuum covers them;
     -- the full rewrite only pays for itself over the genesis replay
     -- (balance_tracker#64 for the same pattern on a 69 GB table).
-    -- isIndexesCreated() is false until prepare_live_switch() in the last
-    -- massive iterations, or the first LIVE iteration.
+    -- isIndexesCreated() is false until prepare_live_switch() while hafbe
+    -- waits for HAF near the head, or the first LIVE iteration.
     IF NOT hafbe_app.isIndexesCreated() THEN
       PERFORM hive.app_request_table_vacuum('hafbe_app', 'current_witness_votes', interval '30 minutes');
       PERFORM hive.app_request_table_vacuum('hafbe_app', 'current_witnesses', interval '30 minutes');
@@ -918,7 +918,7 @@ BEGIN
 
     RETURN;
   END IF;
-  -- Normally done by prepare_live_switch() in the last massive iterations; the
+  -- Normally done by prepare_live_switch() while hafbe waits for HAF; the
   -- caches are then filled by single_processing() below, whose first
   -- process_witness_votes_cache(_block) is a full recompute.
   IF NOT hafbe_app.isIndexesCreated() THEN
@@ -1200,25 +1200,91 @@ END
 $$;
 
 /**
+ * haf_tables_restored()
+ * ---------------------
+ * Whether HAF's index phase has restored the core indexes of every hafd table
+ * among _relations (tables, or views, resolved to the tables they read) and of
+ * every hafd table the current transaction has locked so far
+ * (haf_core_indexes_created()). A step of prepare_live_switch_step() runs only
+ * when this holds for what it reads: it keeps those locks until it commits, and
+ * HAF's restore of a table's primary key or unique constraint needs an ACCESS
+ * EXCLUSIVE lock on it, which a read would hold off for the whole step.
+ *
+ * @param _relations  Relations the step reads besides what is locked already
+ */
+CREATE OR REPLACE FUNCTION hafbe_app.haf_tables_restored(_relations TEXT[])
+RETURNS BOOLEAN
+LANGUAGE plpgsql STABLE
+AS
+$$
+BEGIN
+  RETURN NOT EXISTS (
+    WITH RECURSIVE rel(oid) AS (
+      SELECT to_regclass(r)::OID FROM unnest(_relations) r
+      UNION
+      SELECT l.relation
+      FROM pg_locks l
+      WHERE l.pid = pg_backend_pid() AND l.locktype = 'relation'
+        AND l.database = (SELECT d.oid FROM pg_database d WHERE d.datname = current_database())
+      UNION
+      -- the relations a view reads
+      SELECT dep.refobjid
+      FROM rel
+      JOIN pg_rewrite rw ON rw.ev_class = rel.oid
+      JOIN pg_depend dep ON dep.classid = 'pg_rewrite'::regclass AND dep.objid = rw.oid
+        AND dep.refclassid = 'pg_class'::regclass AND dep.refobjid <> rel.oid
+    )
+    SELECT 1
+    FROM rel
+    JOIN pg_class c ON c.oid = rel.oid
+    WHERE c.relnamespace = 'hafd'::regnamespace AND c.relkind IN ('r', 'p')
+      AND NOT hafbe_app.haf_core_indexes_created(format('hafd.%I', c.relname))
+  );
+END
+$$;
+
+/**
+ * schema_size()
+ * -------------
+ * Total size of the tables of a schema, their indexes and TOAST included, for
+ * the log of prepare_live_switch_step().
+ */
+CREATE OR REPLACE FUNCTION hafbe_app.schema_size(_schema TEXT)
+RETURNS BIGINT
+LANGUAGE sql STABLE
+AS
+$$
+  SELECT COALESCE(sum(pg_total_relation_size(c.oid)), 0)::BIGINT
+  FROM pg_class c
+  WHERE c.relnamespace = to_regnamespace(_schema) AND c.relkind = 'r'
+$$;
+
+/**
  * prepare_live_switch_step()
  * --------------------------
  * Does the next step of the work that ends the massive sync (see
- * prepare_live_switch()) that can run now, logging its start and its duration
- * with whether HAF was ready, or nothing once all are done.
+ * prepare_live_switch()) that can run now, logging its start and then its
+ * duration, the size of the schema it writes and by how much the step changed
+ * it (committed with the step), and whether HAF was ready; or nothing once all
+ * are done.
+ *
+ * A step runs only once HAF's index phase has restored every hafd table it reads
+ * (directly or through the context's views) and every one the caller's
+ * transaction has locked before it (haf_tables_restored()), so that it holds no
+ * lock HAF still needs; a HAF-reading step that cannot run yet waits for a later
+ * call and the steps after it run. The caller commits each step on its own.
  *
  * Steps, in order, each skipped once done:
  * 1. fill_account_ops_count_ahead(_last_block): process_account_ops_count() then
  *    adds every later range, massive or LIVE, to the filled table. Reads
- *    hafd.account_operations: while HAF's index phase has not restored its core
- *    indexes, this step and the next wait for a later call and the steps after
- *    them run
+ *    hafd.account_operations and the context's accounts_view (hafd.accounts);
+ *    until it is done, the next step waits too
  * 2. create_hafbe_indexes(): the later massive iterations maintain them, and
  *    process_blocks() skips its own call on the first LIVE block
  * 3. the balance tracker's finalize_massive_sync_before_forking(): its rollup
  *    backfill and history key-order rewrite; done once
  *    period_rollups_maintained(), after which its massive batches keep the rollups
- *    current. Joins hafd.blocks: waits for a later call, as step 1, while the
- *    core indexes of hafd.blocks are missing
+ *    current. Joins its context's blocks_view (hafd.blocks)
  * 4. the balance tracker's finalize_massive_sync_restore_indexes(): its index
  *    restore; done once its isIndexesCreated(). The context stays non-forking.
  * 5. create_rowid_indexes(): the hive_rowid indexes of the registered tables of
@@ -1247,10 +1313,12 @@ DECLARE
   __ready CONSTANT BOOLEAN := hive.is_instance_ready();
   __start_ts TIMESTAMPTZ;
   __step TEXT;
+  __schema TEXT := 'hafbe_app';
+  __size BIGINT;
   __done BOOLEAN;
 BEGIN
   IF NOT hafbe_app.account_ops_count_filled() THEN
-    IF hafbe_app.haf_core_indexes_created('hafd.account_operations') THEN
+    IF hafbe_app.haf_tables_restored(ARRAY['hafd.account_operations', 'hafbe_app.accounts_view', 'hafd.applications']) THEN
       __step := 'fill_account_ops_count_ahead';
     END IF;
   ELSIF NOT hafbe_app.isIndexesCreated() THEN
@@ -1258,9 +1326,10 @@ BEGIN
   END IF;
 
   IF __step IS NULL AND to_regproc(format('%I.finalize_massive_sync_restore_indexes', _context_btracker)) IS NOT NULL THEN
+    __schema := _context_btracker;
     EXECUTE format('SELECT %I.period_rollups_maintained()', _context_btracker) INTO __done;
     IF NOT __done THEN
-      IF hafbe_app.haf_core_indexes_created('hafd.blocks') THEN
+      IF hafbe_app.haf_tables_restored(ARRAY[format('%I.blocks_view', _context_btracker)]) THEN
         __step := 'finalize_massive_sync_before_forking (balance tracker)';
       END IF;
     ELSE
@@ -1271,12 +1340,19 @@ BEGIN
     END IF;
   END IF;
 
+  -- any step keeps what the transaction locked so far (the caller's checks, the
+  -- choice above) to its commit
+  IF NOT hafbe_app.haf_tables_restored('{}') THEN
+    RETURN NULL;
+  END IF;
+
   IF __step IS NULL THEN
     RETURN hafbe_app.create_rowid_indexes(ARRAY['hafbe_app', _context_btracker], _last_block, _rowid_budget);
   END IF;
 
   RAISE NOTICE '[LIVE SWITCH] % at block % before LIVE: started, HAF ready: %', __step, _last_block, __ready;
   __start_ts := clock_timestamp();
+  __size := hafbe_app.schema_size(__schema);
   CASE __step
     WHEN 'fill_account_ops_count_ahead' THEN
       PERFORM hafbe_app.fill_account_ops_count_ahead(_last_block);
@@ -1288,8 +1364,9 @@ BEGIN
       EXECUTE format('SELECT %I.finalize_massive_sync_restore_indexes(%L)', _context_btracker, _context_btracker);
   END CASE;
 
-  RAISE NOTICE '[LIVE SWITCH] % at block % before LIVE: % s, HAF ready: %',
-    __step, _last_block, ROUND(EXTRACT(epoch FROM clock_timestamp() - __start_ts), 3), __ready;
+  RAISE NOTICE '[LIVE SWITCH] % at block % before LIVE: % s, schema % % (% by the step), HAF ready: %',
+    __step, _last_block, ROUND(EXTRACT(epoch FROM clock_timestamp() - __start_ts), 3),
+    __schema, pg_size_pretty(hafbe_app.schema_size(__schema)), pg_size_pretty(hafbe_app.schema_size(__schema) - __size), __ready;
   RETURN __step;
 END
 $$;
@@ -1301,13 +1378,14 @@ $$;
  * would otherwise do in its one transaction, ahead of it instead: one step per
  * call (prepare_live_switch_step()), each committed on its own. A long first
  * LIVE transaction delays going live and holds back the xmin horizon of the
- * whole database for its duration. Called in the last massive iterations, and
- * by prepare_live_switch_idle() while hafbe waits for HAF.
+ * whole database for its duration. Called only by prepare_live_switch_idle()
+ * while hafbe waits for HAF, never inside a block range's transaction: that one
+ * reads HAF's tables, whose locks a step would keep for its whole duration.
  *
  * Starts only within __distance blocks of the estimated chain head, so that a
  * short replay (CI's), which HAF follows with millions of blocks of massive
  * sync, does not build the indexes those batches would then maintain. Whether
- * HAF is ready does not matter: a step that needs a core index HAF has not
+ * HAF is ready does not matter: a step that reads a hafd table HAF has not
  * restored yet waits for a later call. A sync that reaches LIVE before the steps
  * are done leaves the rest to the first LIVE block as before.
  *
@@ -1423,10 +1501,9 @@ $$;
  * 3. Call hafbe_app.process_blocks() (HAF Block Explorer) - measure time
  * 4. Call hive.app_state_providers_update() (HAF core state) - measure time
  * 5. Insert timing metrics into sync_time_logs
- * 6. In massive sync, prepare_live_switch() (hafbe's and the balance tracker's
- *    end-of-sync steps, one per iteration near the head; prepare_live_switch_idle()
- *    goes on with them while no block comes)
- * 7. Update app_status with reporting timestamps
+ * 6. Update app_status with reporting timestamps
+ * The end-of-sync steps of hafbe and the balance tracker are not run here but
+ * between ranges, each in its own transaction (prepare_live_switch_idle()).
  *
  * @param _context_hafbe    HAF context name for hafbe
  * @param _context_btracker HAF context name for balance tracker
@@ -1522,10 +1599,6 @@ BEGIN
   __step_ts := hafbe_app.log_live_switch_step(__first_live, 'hive.app_state_providers_update', __step_ts);
 
   INSERT INTO hafbe_app.sync_time_logs (block_num, time_json) VALUES (_block_range.first_block, _time);
-
-  IF __massive THEN
-    PERFORM hafbe_app.prepare_live_switch(_block_range.last_block, _context_btracker);
-  END IF;
 
   -- per-range timing: a batch summary in massive sync, one line per block at
   -- head - the driver's periodic summary covers the latter, so DEBUG there

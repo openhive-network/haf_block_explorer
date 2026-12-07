@@ -169,7 +169,8 @@ choose_loop() {
 
 # haf_app_driver.py idles on the client side between ranges and calls nothing then, so the
 # work that ends the massive sync, which hafbe would otherwise leave to its first LIVE block,
-# runs from here while hafbe waits for HAF: after a replay, through HAF's index phase.
+# runs from here while hafbe waits for HAF: after a replay, through HAF's index phase. It never
+# runs in the driver's range transaction, whose reads of HAF's tables it would hold locked.
 # hafbe_app.prepare_live_switch_idle() does one step per call, in its own transaction, and
 # nothing unless hafbe has caught up with HAF near the chain head; it never overlaps the
 # driver's iteration. Polls every LIVE_SWITCH_PREP_INTERVAL seconds, the first time after
