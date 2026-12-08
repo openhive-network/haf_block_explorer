@@ -1286,11 +1286,12 @@ $$;
  * --------------------
  * The name prepare_live_switch_step() logs and returns for the balance
  * tracker's next finalize_massive_sync_before_forking_step() call: the phase it
- * runs and, for a rollup chunk, the account it starts after, as its progress
- * table holds them ('order_balance_history' before the first call). A key-order
- * rewrite is one CLUSTER that cannot be split, so its time shows in the log
- * apart from the rollup chunks'. Without the step function, the monolithic
- * call's name.
+ * runs ('order_balance_history' before the first call), as its progress table
+ * holds it, and what of the phase the call does: for a rollup chunk the account
+ * it starts after; for a chunk of a history table's key-order rewrite its stage
+ * (prepare, stage from page N of M, truncate, copy back key range N of M,
+ * finish), so that each chunk's time shows apart in the log. Without the step
+ * function, the monolithic call's name.
  *
  * @param _context_btracker  The embedded balance tracker's context (its schema)
  */
@@ -1301,18 +1302,31 @@ AS
 $$
 DECLARE
   __phase TEXT;
-  __after INT;
+  __detail TEXT;
 BEGIN
   IF to_regproc(format('%I.finalize_massive_sync_before_forking_step', _context_btracker)) IS NULL THEN
     RETURN 'finalize_massive_sync_before_forking (balance tracker)';
   END IF;
 
   EXECUTE format(
-    'SELECT p.phase, CASE p.phase WHEN ''balance_rollups'' THEN p.balance_through WHEN ''saving_rollups'' THEN p.saving_through END
-     FROM %I.period_rollups_backfill_progress p', _context_btracker)
-  INTO __phase, __after;
-  RETURN format('finalize_massive_sync_before_forking_step %s%s (balance tracker)',
-    COALESCE(__phase, 'order_balance_history'), ' after account ' || __after);
+    $q$SELECT p.phase,
+       CASE
+         WHEN p.phase = 'balance_rollups' THEN 'after account ' || p.balance_through
+         WHEN p.phase = 'saving_rollups' THEN 'after account ' || p.saving_through
+         WHEN p.phase NOT LIKE 'order\_%%' THEN NULL
+         WHEN p.order_heap_pages IS NULL THEN 'prepare'
+         WHEN p.order_staged_pages < p.order_heap_pages THEN format('stage from page %%s of %%s', p.order_staged_pages, p.order_heap_pages)
+         WHEN NOT p.order_truncated THEN 'truncate'
+         WHEN p.order_copied_parts < p.order_parts THEN format('copy back key range %%s of %%s', p.order_copied_parts + 1, p.order_parts)
+         ELSE 'finish'
+       END
+     FROM %I.period_rollups_backfill_progress p$q$, _context_btracker)
+  INTO __phase, __detail;
+  IF __phase IS NULL THEN
+    __phase := 'order_balance_history';
+    __detail := 'prepare';
+  END IF;
+  RETURN format('finalize_massive_sync_before_forking_step %s%s (balance tracker)', __phase, ' ' || __detail);
 END
 $$;
 
@@ -1344,8 +1358,8 @@ $$;
  *    (with its last chunk), after which its massive batches keep the rollups
  *    current. A balance tracker without the step function does it all in one
  *    call (finalize_massive_sync_before_forking()). Reads its context's
- *    blocks_view (hafd.blocks). A key-order rewrite, and the monolithic call,
- *    cannot be split: their start logs a WARNING that a range waits for them
+ *    blocks_view (hafd.blocks). The monolithic call cannot be split: its start
+ *    logs a WARNING that a range waits for it
  * 4. the balance tracker's finalize_massive_sync_restore_indexes(): its index
  *    restore; done once its isIndexesCreated(). The context stays non-forking.
  * 5. create_rowid_indexes(): the hive_rowid indexes of the registered tables of
@@ -1412,7 +1426,7 @@ BEGIN
   END IF;
 
   RAISE NOTICE '[LIVE SWITCH] % at block % before LIVE: started, HAF ready: %', __step, _last_block, __ready;
-  IF __step LIKE 'finalize_massive_sync_before_forking_step order\_%' OR __step = 'finalize_massive_sync_before_forking (balance tracker)' THEN
+  IF __step = 'finalize_massive_sync_before_forking (balance tracker)' THEN
     RAISE WARNING '[LIVE SWITCH] % at block % before LIVE: one transaction that cannot be split; a block range that arrives meanwhile waits for it',
       __step, _last_block;
   END IF;

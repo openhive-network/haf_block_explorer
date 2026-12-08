@@ -11,8 +11,9 @@
 --   5. with the balance tracker (hafbe_bal) put back as its massive sync leaves it (app indexes
 --      dropped through HAF, rollups empty and not backfilled) and its rollup chunk size a third of
 --      account_balance_history, prepare_live_switch_step() does one chunk of its
---      finalize_massive_sync_before_forking_step() per call, named by its phase: the two key-order
---      rewrites, several balance rollup chunks, the savings ones and the freeze, of which only the
+--      finalize_massive_sync_before_forking_step() per call, named by its phase and stage: the two
+--      key-order rewrites chunk by chunk (that of account_balance_history staged in at least two),
+--      several balance rollup chunks, the savings ones and the freeze, of which only the
 --      last turns period_rollups_maintained() true; a balance rollup chunk rolled back leaves the
 --      progress as it was and the next call redoes it; then its finalize_massive_sync_restore_indexes()
 --      in the next call, which leave the rollups backfilled and maintained, the indexes restored and
@@ -62,15 +63,26 @@ $f$;
 SELECT set_config('custom.btracker_rollup_backfill_chunk_rows',
   (SELECT count(*) / 3 + 1 FROM hafbe_bal.account_balance_history)::TEXT, true);
 
+-- the chunks of the key-order rewrite of the history table of phase _phase, the staging one at
+-- least _min_stage times
+CREATE FUNCTION pg_temp.key_order_chunks(_phase TEXT, _min_stage INT)
+RETURNS TEXT LANGUAGE sql IMMUTABLE AS $f$
+  SELECT format(
+    '%1$s %3$s prepare %2$s(\|%1$s %3$s stage from page \d+ of \d+ %2$s){%4$s,}'
+    '\|%1$s %3$s truncate %2$s(\|%1$s %3$s copy back key range \d+ of \d+ %2$s)+\|%1$s %3$s finish %2$s',
+    'finalize_massive_sync_before_forking_step', '\(balance tracker\)', _phase, _min_stage)
+$f$;
+
 -- whether _steps are the balance tracker's finalize chunks, in order, then its index restore
 CREATE FUNCTION pg_temp.is_finalize_chunks_then_restore(_steps TEXT[])
 RETURNS BOOLEAN LANGUAGE sql IMMUTABLE AS $f$
   SELECT array_to_string(_steps, '|') ~ format(
-    '^%1$s order_balance_history %2$s\|%1$s order_savings_history %2$s'
+    '^%3$s\|%4$s'
     '\|%1$s balance_rollups after account -1 %2$s(\|%1$s balance_rollups after account \d+ %2$s)+'
     '\|%1$s saving_rollups after account -1 %2$s(\|%1$s saving_rollups after account \d+ %2$s)*'
     '\|%1$s freeze %2$s\|finalize_massive_sync_restore_indexes %2$s$',
-    'finalize_massive_sync_before_forking_step', '\(balance tracker\)')
+    'finalize_massive_sync_before_forking_step', '\(balance tracker\)',
+    pg_temp.key_order_chunks('order_balance_history', 2), pg_temp.key_order_chunks('order_savings_history', 0))
 $f$;
 
 SAVEPOINT before_index_phase;
@@ -220,7 +232,7 @@ BEGIN
 
   LOOP
     -- the first balance rollup chunk, rolled back as a failed one: the next call redoes it
-    IF __rolled_back IS NULL AND __steps[cardinality(__steps)] LIKE '% order_savings_history %' THEN
+    IF __rolled_back IS NULL AND __steps[cardinality(__steps)] LIKE '% order_savings_history finish %' THEN
       __next := hafbe_app.finalize_step_name('hafbe_bal');
       BEGIN
         __rolled_back := hafbe_app.prepare_live_switch_step(__block, 'hafbe_bal', INTERVAL '0');
