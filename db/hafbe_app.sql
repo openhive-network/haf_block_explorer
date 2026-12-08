@@ -1322,7 +1322,8 @@ $$;
  *    (with its last chunk), after which its massive batches keep the rollups
  *    current. A balance tracker without the step function does it all in one
  *    call (finalize_massive_sync_before_forking()). Reads its context's
- *    blocks_view (hafd.blocks)
+ *    blocks_view (hafd.blocks). A key-order rewrite, and the monolithic call,
+ *    cannot be split: their start logs a WARNING that a range waits for them
  * 4. the balance tracker's finalize_massive_sync_restore_indexes(): its index
  *    restore; done once its isIndexesCreated(). The context stays non-forking.
  * 5. create_rowid_indexes(): the hive_rowid indexes of the registered tables of
@@ -1389,6 +1390,10 @@ BEGIN
   END IF;
 
   RAISE NOTICE '[LIVE SWITCH] % at block % before LIVE: started, HAF ready: %', __step, _last_block, __ready;
+  IF __step LIKE 'finalize_massive_sync_before_forking_step order\_%' OR __step = 'finalize_massive_sync_before_forking (balance tracker)' THEN
+    RAISE WARNING '[LIVE SWITCH] % at block % before LIVE: one transaction that cannot be split; a block range that arrives meanwhile waits for it',
+      __step, _last_block;
+  END IF;
   __start_ts := clock_timestamp();
   __size := hafbe_app.schema_size(__schema);
   CASE __step
@@ -1474,6 +1479,60 @@ END
 $$;
 
 /**
+ * live_switch_step_lock_key()
+ * ---------------------------
+ * The transaction advisory lock a step of prepare_live_switch_idle() holds to
+ * its commit and every block range's transaction from its start
+ * (wait_for_live_switch_step()), so that the two never overlap.
+ */
+CREATE OR REPLACE FUNCTION hafbe_app.live_switch_step_lock_key()
+RETURNS BIGINT
+LANGUAGE sql IMMUTABLE
+AS
+$$
+  SELECT hashtext('hafbe_app live switch step')::BIGINT
+$$;
+
+/**
+ * wait_for_live_switch_step()
+ * ---------------------------
+ * Called first in every block range's transaction: takes the lock of
+ * live_switch_step_lock_key() to its commit, so that prepare_live_switch_idle()
+ * starts no step meanwhile; if a step holds it, logs the step's session and
+ * how long it has run, and waits for it to commit (one step at most: none
+ * starts once HAF is ready or has blocks past hafbe's).
+ */
+CREATE OR REPLACE FUNCTION hafbe_app.wait_for_live_switch_step()
+RETURNS VOID
+LANGUAGE plpgsql VOLATILE
+AS
+$$
+DECLARE
+  __key CONSTANT BIGINT := hafbe_app.live_switch_step_lock_key();
+  __start_ts TIMESTAMPTZ;
+  __pid INT;
+  __running INTERVAL;
+BEGIN
+  IF pg_try_advisory_xact_lock(__key) THEN
+    RETURN;
+  END IF;
+
+  __start_ts := clock_timestamp();
+  SELECT a.pid, __start_ts - a.xact_start INTO __pid, __running
+  FROM pg_locks l
+  JOIN pg_stat_activity a ON a.pid = l.pid
+  WHERE l.locktype = 'advisory' AND l.granted AND l.database = (SELECT d.oid FROM pg_database d WHERE d.datname = current_database())
+    AND l.classid = ((__key >> 32) & 4294967295)::OID AND l.objid = (__key & 4294967295)::OID AND l.objsubid = 1
+  LIMIT 1;
+  RAISE NOTICE '[LIVE SWITCH] block range waits for the step of prepare_live_switch_idle() in pid %, running for % s',
+    __pid, ROUND(EXTRACT(epoch FROM __running), 3);
+  PERFORM pg_advisory_xact_lock(__key);
+  RAISE NOTICE '[LIVE SWITCH] block range waited % s for the step of prepare_live_switch_idle()',
+    ROUND(EXTRACT(epoch FROM clock_timestamp() - __start_ts), 3);
+END
+$$;
+
+/**
  * prepare_live_switch_idle()
  * --------------------------
  * prepare_live_switch() while hafbe has nothing to process: after a replay hafbe
@@ -1483,12 +1542,16 @@ $$;
  * scripts/process_blocks.sh beside haf_app_driver.py, which calls nothing between
  * ranges; the caller commits each step.
  *
- * Does nothing once _context_hafbe is forking (its first LIVE block did the
- * rest), or unless it has processed HAF's last irreversible block. Takes the
- * group's hafd.contexts rows first (FOR NO KEY UPDATE SKIP LOCKED): the block
- * processor's iteration updates them at its start, so a step never overlaps an
- * iteration in flight (this does nothing then), and the next iteration waits
- * until the step's transaction ends.
+ * Starts no step once _context_hafbe is forking (its first LIVE block did the
+ * rest), once HAF is ready (hive.is_instance_ready(): its first LIVE block comes
+ * next and does the rest), or unless it has processed HAF's last irreversible
+ * block. A step never overlaps a block range: it takes the lock of
+ * live_switch_step_lock_key() (none when a range holds it) and then checks the
+ * group's hafd.contexts rows (FOR NO KEY UPDATE SKIP LOCKED, which the block
+ * processor's iteration updates at its start) in a subtransaction it rolls back,
+ * so that it holds neither them nor HAF's contexts gate for the step: the next
+ * iteration starts at once and its range waits for the step's commit in
+ * wait_for_live_switch_step().
  *
  * @param _context_hafbe     hafbe's context, the group's lead
  * @param _context_btracker  The embedded balance tracker's context (its schema)
@@ -1503,22 +1566,35 @@ DECLARE
   __contexts CONSTANT TEXT[] := ARRAY[_context_hafbe, _context_btracker];
   __locked INT;
 BEGIN
-  -- the checks are repeated under the lock; these keep the far-from-head massive
-  -- sync from taking it
+  -- the checks are repeated after the contexts' check; these keep the
+  -- far-from-head massive sync from taking any lock
   IF hive.app_is_forking(_context_hafbe)
+     OR hive.is_instance_ready()
      OR hive.app_get_current_block_num(_context_hafbe) < hive.app_get_irreversible_block()
      OR NOT hafbe_app.is_near_head(hive.app_get_current_block_num(_context_hafbe)) THEN
     RETURN NULL;
   END IF;
 
-  -- as hive.app_next_iteration() does before it touches hafd.contexts
-  IF to_regprocedure('hive.app_enter_contexts_gate()') IS NOT NULL THEN
-    PERFORM hive.app_enter_contexts_gate();
+  IF NOT pg_try_advisory_xact_lock(hafbe_app.live_switch_step_lock_key()) THEN
+    RETURN NULL;
   END IF;
-  PERFORM 1 FROM hafd.contexts c WHERE c.name::TEXT = ANY(__contexts) FOR NO KEY UPDATE SKIP LOCKED;
-  GET DIAGNOSTICS __locked = ROW_COUNT;
+
+  -- rolled back to release the rows and the gate: an iteration that locks them
+  -- after this waits for the step only once its range starts
+  BEGIN
+    -- as hive.app_next_iteration() does before it touches hafd.contexts
+    IF to_regprocedure('hive.app_enter_contexts_gate()') IS NOT NULL THEN
+      PERFORM hive.app_enter_contexts_gate();
+    END IF;
+    PERFORM 1 FROM hafd.contexts c WHERE c.name::TEXT = ANY(__contexts) FOR NO KEY UPDATE SKIP LOCKED;
+    GET DIAGNOSTICS __locked = ROW_COUNT;
+    RAISE SQLSTATE 'HBE01';
+  EXCEPTION WHEN SQLSTATE 'HBE01' THEN
+    NULL;
+  END;
   IF __locked < cardinality(__contexts)
      OR hive.app_is_forking(_context_hafbe)
+     OR hive.is_instance_ready()
      OR hive.app_get_current_block_num(_context_hafbe) < hive.app_get_irreversible_block() THEN
     RETURN NULL;
   END IF;
@@ -1534,6 +1610,8 @@ $$;
  * Manages both Balance Tracker and HAF Block Explorer processing with timing.
  *
  * Execution sequence:
+ * 0. Wait for a step of prepare_live_switch_idle() in flight, if any, and keep
+ *    the next from starting (wait_for_live_switch_step())
  * 1. Log block range or block number (based on stage); on the first LIVE
  *    block, the end of the massive sync and the switch to forking, each step
  *    logged with its duration ([LIVE SWITCH] NOTICEs)
@@ -1565,8 +1643,11 @@ DECLARE
   __massive  BOOLEAN := hive.get_current_stage_name(_context_hafbe) = 'MASSIVE_PROCESSING';
   -- only the first LIVE block finds the context not forking yet
   __first_live BOOLEAN := NOT __massive AND NOT hive.app_is_forking(_context_hafbe);
-  __step_ts  TIMESTAMPTZ := clock_timestamp();
+  __step_ts  TIMESTAMPTZ;
+  __finalized BOOLEAN;
 BEGIN
+  PERFORM hafbe_app.wait_for_live_switch_step();
+  __step_ts := clock_timestamp();
   IF __massive THEN
     RAISE NOTICE '[MASSIVE] Attempting to process a block range: <%, %>', _block_range.first_block, _block_range.last_block;
   ELSE
@@ -1603,6 +1684,13 @@ BEGIN
     -- Looked up dynamically so this keeps working against an older balance
     -- tracker that does not have it yet.
     IF to_regproc('finalize_massive_sync_before_forking') IS NOT NULL THEN
+      IF __first_live AND to_regproc(format('%I.period_rollups_maintained', _context_btracker)) IS NOT NULL THEN
+        EXECUTE format('SELECT %I.period_rollups_maintained()', _context_btracker) INTO __finalized;
+        IF NOT __finalized THEN
+          RAISE WARNING '[LIVE SWITCH] first LIVE block %: HAF went live before the steps between ranges finished the balance tracker''s finalize; it runs here from %',
+            _block_range.first_block, hafbe_app.finalize_step_name(_context_btracker);
+        END IF;
+      END IF;
       EXECUTE format('SELECT finalize_massive_sync_before_forking(%L)', _context_btracker);
     END IF;
     __step_ts := hafbe_app.log_live_switch_step(__first_live, 'finalize_massive_sync_before_forking (balance tracker)', __step_ts);

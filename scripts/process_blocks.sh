@@ -172,16 +172,29 @@ choose_loop() {
 # runs from here while hafbe waits for HAF: after a replay, through HAF's index phase. It never
 # runs in the driver's range transaction, whose reads of HAF's tables it would hold locked.
 # hafbe_app.prepare_live_switch_idle() does one step per call, in its own transaction, and
-# nothing unless hafbe has caught up with HAF near the chain head; it never overlaps the
-# driver's iteration. Polls every LIVE_SWITCH_PREP_INTERVAL seconds, the first time after
-# one interval, and at once after a step; stops when hafbe_app is forking (its first LIVE
-# block did the rest) or the driver ($1) is gone. Its server messages go to the log like the
-# driver's.
+# nothing unless hafbe has caught up with HAF near the chain head and HAF is not ready yet; it
+# never overlaps the driver's range. Polls every LIVE_SWITCH_PREP_INTERVAL seconds, the first
+# time after one interval, and at once after a step; stops when hafbe_app is forking (its first
+# LIVE block did the rest) or the driver ($1) is gone. Its server messages (each step's
+# [LIVE SWITCH] start and duration NOTICEs) go to the log as they arrive, like the driver's.
 LIVE_SWITCH_PREP_INTERVAL=30
+live_switch_prep_log() {
+    local log_file="$1" line
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        line="$(date -u +%Y-%m-%dT%H:%M:%SZ) live_switch_prep: $line"
+        echo "$line"
+        if [ -n "$log_file" ] && [ "$log_file" != "STDOUT" ]; then
+            echo "$line" >> "$log_file"
+        fi
+    done
+}
 live_switch_prep() {
     local driver_pid="$1" log_file="$2" result forking errfile status pause=$LIVE_SWITCH_PREP_INTERVAL
     local access="${POSTGRES_ACCESS%%\?*}?application_name=block_explorer_live_switch_prep"
     errfile="$(mktemp)"
+    # the step's messages reach the log through this, not through $(...)
+    exec 3>&1
     while :; do
         while [ "$pause" -gt 0 ]; do
             kill -0 "$driver_pid" 2>/dev/null || { rm -f "$errfile"; return 0; }
@@ -191,26 +204,21 @@ live_switch_prep() {
         pause=$LIVE_SWITCH_PREP_INTERVAL
         status=0
         forking="$(psql "$access" -X -w -Atq -v ON_ERROR_STOP=on -c "SELECT hive.app_is_forking('hafbe_app')" 2>"$errfile")" || status=$?
+        live_switch_prep_log "$log_file" < "$errfile"
         if [ "$status" -eq 0 ] && [ "$forking" = "t" ]; then
             rm -f "$errfile"
             return 0
         fi
         if [ "$status" -eq 0 ]; then
             # search_path as the driver's process_blocks procedure sets it; the backend gives
-            # up on a step once this process is gone
+            # up on a step once this process is gone. The step's messages are piped, not kept
+            # until it ends: a step may run for an hour.
             result="$(PGOPTIONS="${PGOPTIONS:+$PGOPTIONS }-c search_path=${BTRACKER_SCHEMA} -c client_connection_check_interval=10s" \
-                psql "$access" -X -w -Atq -v ON_ERROR_STOP=on \
-                -c "SELECT hafbe_app.prepare_live_switch_idle('hafbe_app', '${BTRACKER_SCHEMA}')" 2>"$errfile")" || status=$?
+                psql "$access" -X -w -At -v ON_ERROR_STOP=on \
+                -c "SELECT hafbe_app.prepare_live_switch_idle('hafbe_app', '${BTRACKER_SCHEMA}')" \
+                2> >(live_switch_prep_log "$log_file" >&3))" || status=$?
             [ "$status" -eq 0 ] && [ -n "$result" ] && pause=0
         fi
-        while IFS= read -r line; do
-            [ -n "$line" ] || continue
-            line="$(date -u +%Y-%m-%dT%H:%M:%SZ) live_switch_prep: $line"
-            echo "$line"
-            if [ -n "$log_file" ] && [ "$log_file" != "STDOUT" ]; then
-                echo "$line" >> "$log_file"
-            fi
-        done < "$errfile"
     done
 }
 
