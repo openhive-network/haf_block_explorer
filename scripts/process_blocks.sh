@@ -172,10 +172,12 @@ choose_loop() {
 # runs from here while hafbe waits for HAF: after a replay, through HAF's index phase. It never
 # runs in the driver's range transaction, whose reads of HAF's tables it would hold locked.
 # hafbe_app.prepare_live_switch_idle() does one step per call, in its own transaction, and
-# nothing unless hafbe has caught up with HAF near the chain head and HAF is not ready yet; it
-# never overlaps the driver's range. Polls every LIVE_SWITCH_PREP_INTERVAL seconds, the first
-# time after one interval, and at once after a step; stops when hafbe_app is forking (its first
-# LIVE block did the rest) or the driver ($1) is gone. Its server messages (each step's
+# nothing unless hafbe has caught up with HAF near the chain head; it never overlaps the
+# driver's range. Once HAF is ready it keeps running the steps that are left, between the
+# non-forking ranges of irreversible blocks hafbe processes meanwhile: hafbe switches to forking
+# only after the last. Polls every LIVE_SWITCH_PREP_INTERVAL seconds, the first time after one
+# interval, and at once after a step; stops when hafbe_app is forking (its first LIVE block did
+# the rest) or the driver ($1) is gone. Its server messages (each step's
 # [LIVE SWITCH] start and duration NOTICEs) go to the log as they arrive, like the driver's.
 LIVE_SWITCH_PREP_INTERVAL=30
 live_switch_prep_log() {

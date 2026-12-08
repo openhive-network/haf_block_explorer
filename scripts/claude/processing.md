@@ -146,8 +146,9 @@ database (32 min and more on mainnet).
   After a replay hafbe reaches HAF's replay head and gets no
   block through HAF's whole index phase (about 2 h on mainnet), so this is where the steps
   run. `prepare_live_switch_idle()` starts no step once `hafbe_app` is forking, once HAF is
-  ready (`hive.is_instance_ready()`: the first LIVE block comes next and does the rest), or
-  unless it has processed `hive.app_get_irreversible_block()`. A step and a block range never
+  ready (`hive.is_instance_ready()`) with no step left that keeps the contexts non-forking
+  (`live_switch_steps_left()`, see "After HAF is ready" below), or unless it has processed
+  `hive.app_get_irreversible_block()`. A step and a block range never
   overlap, and an iteration never waits behind a step for HAF's rows (#242): the step takes
   the transaction advisory lock `live_switch_step_lock_key()` (nothing if a range holds it),
   then checks the group's `hafd.contexts` rows `FOR NO KEY UPDATE SKIP LOCKED` (after
@@ -214,8 +215,27 @@ database (32 min and more on mainnet).
   `create_hafbe_indexes()` registers the comment search indexes only once
   `hive.is_instance_ready()`, so that the index phase does not build them; the first
   LIVE block registers them otherwise.
-  A sync that reaches LIVE first leaves the rest to the first LIVE block.
-- **First LIVE block** (the context not forking yet), in one transaction:
+- **After HAF is ready, while steps are left** (#243): `live_switch_steps_left()` is true
+  while `prepare_live_switch_step()` has any step left, whether or not it can run now
+  (the fill, hafbe's indexes, the balance tracker's finalize chunks and index restore,
+  a registered table without a rowid index, `tables_without_rowid_index()`). A LIVE range
+  of the still non-forking contexts is then not the first LIVE block: HAF gives a
+  non-forking context near the head only irreversible blocks, and `log_and_process_blocks()`
+  processes the range as a massive one (`btracker_massive_processing()` and
+  `hafbe_app.massive_processing()`, logged as `[LIVE SWITCH] block range <a, b> before LIVE:
+  steps left, processed as massive, not forking yet`). It does not call
+  `btracker_process_blocks()`, which on a non-forking LIVE range with HAF ready would run the
+  balance tracker's whole `finalize_massive_sync()` in the range. Between those ranges
+  `prepare_live_switch_idle()` keeps running the steps (one committed step per call, the
+  same advisory lock), each time hafbe has caught up with HAF's irreversible block. The
+  range that finds the last step committed (checked after `wait_for_live_switch_step()`)
+  is the first LIVE block, which then only switches to forking. A step that keeps failing
+  keeps the contexts non-forking, still processing irreversible blocks. Exception: a balance
+  tracker with `finalize_massive_sync_restore_indexes` but without
+  `finalize_massive_sync_before_forking_step` has only the monolithic call;
+  `live_switch_steps_left()` is false while that is left, so no step starts once HAF is
+  ready and the first LIVE block runs it with the `WARNING`, as before.
+- **First LIVE block** (the context not forking, no step left), in one transaction:
   `finalize_account_ops_count()` (no-op when done), the balance tracker's
   `finalize_massive_sync_before_forking()` (a `WARNING` naming the phase it starts from when
   the steps before LIVE left part of it), `request_tables_freeze()`,
@@ -338,7 +358,9 @@ HAFBE delegates some processing to integrated submodules:
 - **Called via**: `btracker_process_blocks()` in `log_and_process_blocks()`
 - **Purpose**: Account balances (HIVE, HBD, VESTS, savings, delegations)
 - **Schema**: `hafbe_bal`
-- **Finalization**: while hafbe waits for HAF, `prepare_live_switch()` runs btracker's
+- **Finalization**: while hafbe waits for HAF, and after HAF is ready between non-forking
+  ranges that `log_and_process_blocks()` processes through `btracker_massive_processing()`,
+  `prepare_live_switch()` runs btracker's
   `finalize_massive_sync_before_forking_step()` chunks and then
   `finalize_massive_sync_restore_indexes()`, one per transaction (see "Switch to LIVE"); else, on the first LIVE block, `log_and_process_blocks()` calls
   btracker's `finalize_massive_sync_before_forking()` before switching both

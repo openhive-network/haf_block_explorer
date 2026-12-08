@@ -1087,6 +1087,50 @@ END
 $$;
 
 /**
+ * tables_without_rowid_index()
+ * ----------------------------
+ * The tables registered in the given contexts that have no valid hive_rowid
+ * index yet and that create_rowid_indexes() can index ahead of
+ * hive.app_context_set_forking(), with their total size: none on a HAF without
+ * hive.app_create_rowid_index or with the lite schema, and none of a context
+ * whose owner the caller cannot act as.
+ *
+ * @param _contexts  Names of the contexts whose registered tables to list
+ */
+CREATE OR REPLACE FUNCTION hafbe_app.tables_without_rowid_index(_contexts TEXT[])
+RETURNS TABLE (context TEXT, schema TEXT, name TEXT, size BIGINT, id BIGINT)
+LANGUAGE plpgsql STABLE
+AS
+$$
+BEGIN
+  IF to_regprocedure('hive.app_create_rowid_index(hafd.context_name, text, text)') IS NULL THEN
+    RETURN;
+  END IF;
+  -- not in the condition above: an older HAF may not have it
+  IF hive.is_lite_schema() THEN
+    RETURN;
+  END IF;
+
+  RETURN QUERY
+  SELECT c.name::TEXT, rt.origin_table_schema::TEXT, rt.origin_table_name::TEXT,
+    pg_total_relation_size(format('%I.%I', rt.origin_table_schema, rt.origin_table_name)::regclass),
+    rt.id::BIGINT
+  FROM hafd.registered_tables rt
+  JOIN hafd.contexts c ON c.id = rt.context_id
+  WHERE c.name::TEXT = ANY(_contexts)
+    -- hive.app_create_rowid_index() raises for any other context
+    AND hive.can_impersonate(current_user, c.owner)
+    AND NOT EXISTS (
+      SELECT 1
+      FROM pg_index i
+      WHERE i.indexrelid = to_regclass(format('%I.%I',
+              rt.origin_table_schema, hive.get_rowid_index_name(rt.origin_table_schema, rt.origin_table_name)))
+        AND i.indisvalid
+    );
+END
+$$;
+
+/**
  * create_rowid_indexes()
  * ----------------------
  * Builds the hive_rowid indexes of the tables registered in the given contexts
@@ -1099,7 +1143,8 @@ $$;
  *
  * Does nothing on a HAF without hive.app_create_rowid_index (set_forking then
  * builds them all, as before) or with the lite schema (registered tables have
- * no hive_rowid there). Skips the contexts whose owner the caller cannot act as.
+ * no hive_rowid there). Skips the contexts whose owner the caller cannot act as
+ * (tables_without_rowid_index()).
  *
  * @param _contexts    Names of the contexts whose registered tables to index
  * @param _last_block  Last block of the massive range just processed, for the log
@@ -1122,35 +1167,12 @@ DECLARE
   __left     INT;
   __built    INT := 0;
 BEGIN
-  IF to_regprocedure('hive.app_create_rowid_index(hafd.context_name, text, text)') IS NULL THEN
-    RETURN NULL;
-  END IF;
-  -- not in the condition above: an older HAF may not have it
-  IF hive.is_lite_schema() THEN
-    RETURN NULL;
-  END IF;
-
   SELECT
     array_agg(t.context ORDER BY t.size DESC, t.id),
     array_agg(t.schema ORDER BY t.size DESC, t.id),
     array_agg(t.name ORDER BY t.size DESC, t.id)
   INTO __contexts, __schemas, __tables
-  FROM (
-    SELECT c.name::TEXT AS context, rt.origin_table_schema::TEXT AS schema, rt.origin_table_name::TEXT AS name, rt.id,
-      pg_total_relation_size(format('%I.%I', rt.origin_table_schema, rt.origin_table_name)::regclass) AS size
-    FROM hafd.registered_tables rt
-    JOIN hafd.contexts c ON c.id = rt.context_id
-    WHERE c.name::TEXT = ANY(_contexts)
-      -- hive.app_create_rowid_index() raises for any other context
-      AND hive.can_impersonate(current_user, c.owner)
-      AND NOT EXISTS (
-        SELECT 1
-        FROM pg_index i
-        WHERE i.indexrelid = to_regclass(format('%I.%I',
-                rt.origin_table_schema, hive.get_rowid_index_name(rt.origin_table_schema, rt.origin_table_name)))
-          AND i.indisvalid
-      )
-  ) t;
+  FROM hafbe_app.tables_without_rowid_index(_contexts) t;
 
   __left := COALESCE(cardinality(__tables), 0);
   IF __left = 0 THEN
@@ -1432,7 +1454,8 @@ $$;
  * sync, does not build the indexes those batches would then maintain. Whether
  * HAF is ready does not matter: a step that reads a hafd table HAF has not
  * restored yet waits for a later call. A sync that reaches LIVE before the steps
- * are done leaves the rest to the first LIVE block as before.
+ * are done stays non-forking and runs the rest between its ranges
+ * (live_switch_steps_left()).
  *
  * @param _last_block        Last block the context has processed
  * @param _context_btracker  The embedded balance tracker's context (its schema)
@@ -1479,6 +1502,44 @@ END
 $$;
 
 /**
+ * live_switch_steps_left()
+ * ------------------------
+ * Whether prepare_live_switch_step() has a step left (whether or not it can run
+ * now) that keeps the contexts from switching to forking: while it has, a LIVE
+ * range of the non-forking contexts is processed as a massive one and the steps
+ * run between ranges (log_and_process_blocks(), prepare_live_switch_idle()).
+ * FALSE while the balance tracker's finalize is left and it has no
+ * finalize_massive_sync_before_forking_step(), only the call that does it all
+ * in one transaction: the first LIVE block does that, as before, with a WARNING.
+ *
+ * @param _context_btracker  The embedded balance tracker's context (its schema)
+ */
+CREATE OR REPLACE FUNCTION hafbe_app.live_switch_steps_left(_context_btracker hive.context_name)
+RETURNS BOOLEAN
+LANGUAGE plpgsql STABLE
+AS
+$$
+DECLARE
+  __done BOOLEAN;
+BEGIN
+  IF to_regproc(format('%I.finalize_massive_sync_restore_indexes', _context_btracker)) IS NOT NULL THEN
+    EXECUTE format('SELECT %I.period_rollups_maintained()', _context_btracker) INTO __done;
+    IF NOT __done THEN
+      RETURN to_regproc(format('%I.finalize_massive_sync_before_forking_step', _context_btracker)) IS NOT NULL;
+    END IF;
+    EXECUTE format('SELECT %I.isIndexesCreated()', _context_btracker) INTO __done;
+    IF NOT __done THEN
+      RETURN TRUE;
+    END IF;
+  END IF;
+
+  RETURN NOT hafbe_app.account_ops_count_filled()
+    OR NOT hafbe_app.isIndexesCreated()
+    OR EXISTS (SELECT 1 FROM hafbe_app.tables_without_rowid_index(ARRAY['hafbe_app', _context_btracker]));
+END
+$$;
+
+/**
  * live_switch_step_lock_key()
  * ---------------------------
  * The transaction advisory lock a step of prepare_live_switch_idle() holds to
@@ -1500,7 +1561,7 @@ $$;
  * live_switch_step_lock_key() to its commit, so that prepare_live_switch_idle()
  * starts no step meanwhile; if a step holds it, logs the step's session and
  * how long it has run, and waits for it to commit (one step at most: none
- * starts once HAF is ready or has blocks past hafbe's).
+ * starts while HAF has blocks past hafbe's).
  */
 CREATE OR REPLACE FUNCTION hafbe_app.wait_for_live_switch_step()
 RETURNS VOID
@@ -1537,15 +1598,18 @@ $$;
  * --------------------------
  * prepare_live_switch() while hafbe has nothing to process: after a replay hafbe
  * catches up with HAF's replay head and then gets no block until HAF has
- * restored its indexes and gone live, which took about 2 hours on mainnet. Called
- * by main() when hive.app_next_iteration() delivers nothing, and by
+ * restored its indexes and gone live, which took about 2 hours on mainnet; once
+ * HAF is ready, between the non-forking LIVE ranges of irreversible blocks that
+ * hafbe processes while steps are left (live_switch_steps_left()). Called by
+ * main() when hive.app_next_iteration() delivers nothing, and by
  * scripts/process_blocks.sh beside haf_app_driver.py, which calls nothing between
  * ranges; the caller commits each step.
  *
  * Starts no step once _context_hafbe is forking (its first LIVE block did the
- * rest), once HAF is ready (hive.is_instance_ready(): its first LIVE block comes
- * next and does the rest), or unless it has processed HAF's last irreversible
- * block. A step never overlaps a block range: it takes the lock of
+ * rest), once HAF is ready (hive.is_instance_ready()) and no step that keeps the
+ * contexts non-forking is left (the first LIVE block comes next and does the
+ * rest), or unless it has processed HAF's last irreversible block. A step never
+ * overlaps a block range: it takes the lock of
  * live_switch_step_lock_key() (none when a range holds it) and then checks the
  * group's hafd.contexts rows (FOR NO KEY UPDATE SKIP LOCKED, which the block
  * processor's iteration updates at its start) in a subtransaction it rolls back,
@@ -1569,7 +1633,7 @@ BEGIN
   -- the checks are repeated after the contexts' check; these keep the
   -- far-from-head massive sync from taking any lock
   IF hive.app_is_forking(_context_hafbe)
-     OR hive.is_instance_ready()
+     OR (hive.is_instance_ready() AND NOT hafbe_app.live_switch_steps_left(_context_btracker))
      OR hive.app_get_current_block_num(_context_hafbe) < hive.app_get_irreversible_block()
      OR NOT hafbe_app.is_near_head(hive.app_get_current_block_num(_context_hafbe)) THEN
     RETURN NULL;
@@ -1594,7 +1658,7 @@ BEGIN
   END;
   IF __locked < cardinality(__contexts)
      OR hive.app_is_forking(_context_hafbe)
-     OR hive.is_instance_ready()
+     OR (hive.is_instance_ready() AND NOT hafbe_app.live_switch_steps_left(_context_btracker))
      OR hive.app_get_current_block_num(_context_hafbe) < hive.app_get_irreversible_block() THEN
     RETURN NULL;
   END IF;
@@ -1614,7 +1678,11 @@ $$;
  *    the next from starting (wait_for_live_switch_step())
  * 1. Log block range or block number (based on stage); on the first LIVE
  *    block, the end of the massive sync and the switch to forking, each step
- *    logged with its duration ([LIVE SWITCH] NOTICEs)
+ *    logged with its duration ([LIVE SWITCH] NOTICEs). A LIVE range of the
+ *    non-forking contexts while steps are left (live_switch_steps_left()) is
+ *    not the first LIVE block: it is processed as a massive one, and the
+ *    contexts stay non-forking (irreversible blocks only) until a range finds
+ *    the last step committed
  * 2. Call btracker_process_blocks() (Balance Tracker) - measure time
  * 3. Call hafbe_app.process_blocks() (HAF Block Explorer) - measure time
  * 4. Call hive.app_state_providers_update() (HAF core state) - measure time
@@ -1641,15 +1709,27 @@ DECLARE
   __end_ts   TIMESTAMPTZ;
   _time      JSONB = '{}'::JSONB;
   __massive  BOOLEAN := hive.get_current_stage_name(_context_hafbe) = 'MASSIVE_PROCESSING';
-  -- only the first LIVE block finds the context not forking yet
-  __first_live BOOLEAN := NOT __massive AND NOT hive.app_is_forking(_context_hafbe);
+  -- a LIVE range of the non-forking contexts while steps are left
+  __pre_live BOOLEAN := FALSE;
+  -- the LIVE range that switches the contexts to forking
+  __first_live BOOLEAN := FALSE;
   __step_ts  TIMESTAMPTZ;
   __finalized BOOLEAN;
 BEGIN
   PERFORM hafbe_app.wait_for_live_switch_step();
+  -- after the wait: the step it waited for may have been the last
+  IF NOT __massive AND NOT hive.app_is_forking(_context_hafbe) THEN
+    __pre_live := hafbe_app.live_switch_steps_left(_context_btracker);
+    __first_live := NOT __pre_live;
+  END IF;
   __step_ts := clock_timestamp();
   IF __massive THEN
     RAISE NOTICE '[MASSIVE] Attempting to process a block range: <%, %>', _block_range.first_block, _block_range.last_block;
+  ELSIF __pre_live THEN
+    -- btracker_process_blocks() would run the balance tracker's whole finalize
+    -- here, and the switch to forking needs the steps done
+    RAISE NOTICE '[LIVE SWITCH] block range <%, %> before LIVE: steps left, processed as massive, not forking yet',
+      _block_range.first_block, _block_range.last_block;
   ELSE
     IF __first_live THEN
       RAISE NOTICE '[LIVE SWITCH] first LIVE block %: ending the massive sync', _block_range.first_block;
@@ -1712,12 +1792,20 @@ BEGIN
   END IF;
 
   SELECT hafbe_backend.get_sync_time(_time, 'time_on_start') INTO _time;
-  PERFORM btracker_process_blocks(_context_btracker, _block_range, false);
+  IF __pre_live THEN
+    CALL btracker_massive_processing(_block_range.first_block, _block_range.last_block, false);
+  ELSE
+    PERFORM btracker_process_blocks(_context_btracker, _block_range, false);
+  END IF;
   SELECT hafbe_backend.get_sync_time(_time, 'btracker') INTO _time;
   __step_ts := hafbe_app.log_live_switch_step(__first_live, 'btracker_process_blocks', __step_ts);
 
   SELECT hafbe_backend.get_sync_time(_time, 'time_on_start') INTO _time;
-  PERFORM hafbe_app.process_blocks(_context_hafbe, _block_range, false);
+  IF __pre_live THEN
+    CALL hafbe_app.massive_processing(_block_range.first_block, _block_range.last_block, false);
+  ELSE
+    PERFORM hafbe_app.process_blocks(_context_hafbe, _block_range, false);
+  END IF;
   SELECT hafbe_backend.get_sync_time(_time, 'hafbe') INTO _time;
   __step_ts := hafbe_app.log_live_switch_step(__first_live, 'hafbe_app.process_blocks', __step_ts);
 
@@ -1730,7 +1818,7 @@ BEGIN
 
   -- per-range timing: a batch summary in massive sync, one line per block at
   -- head - the driver's periodic summary covers the latter, so DEBUG there
-  IF __massive THEN
+  IF __massive OR __pre_live THEN
     RAISE NOTICE 'Processed blocks in % seconds',
     ROUND(EXTRACT(epoch FROM (SELECT clock_timestamp() - last_reported_at FROM hafbe_app.app_status LIMIT 1)), 3);
     RAISE NOTICE 'Block processing running for % minutes',
