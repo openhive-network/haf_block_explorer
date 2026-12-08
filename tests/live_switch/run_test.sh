@@ -15,6 +15,11 @@
 # must neither read that table (they would wait behind the request) nor block the request.
 # Skipped, with a message, when the role may not lock it so.
 #
+# Then the overlap of a step with a block range: step_session.sql runs
+# prepare_live_switch_idle() with a step that sleeps for STEP_SECONDS (none while HAF is
+# ready), and range_session.sql, started meanwhile, must lock the group's hafd.contexts rows at
+# once, as hive.app_next_iteration() does, and start its range within the rest of the step.
+#
 # EXIT CODES:
 #   0 - Passed
 #   1 - Failed
@@ -79,7 +84,8 @@ done
 
 POSTGRES_ACCESS="${POSTGRES_URL:-postgresql://$POSTGRES_USER@$POSTGRES_HOST:$POSTGRES_PORT/$POSTGRES_DATABASE}"
 
-CONCURRENT_SESSIONS="'live_switch_test_reader', 'live_switch_test_restore'"
+CONCURRENT_SESSIONS="'live_switch_test_reader', 'live_switch_test_restore', 'live_switch_test_step'"
+STEP_SECONDS=10
 
 stop_concurrent_sessions() {
     psql "$POSTGRES_ACCESS" -X -Atq -c "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
@@ -115,6 +121,31 @@ start_concurrent_sessions() {
         || { echo "ERROR: the ACCESS EXCLUSIVE request on hafd.transactions is not pending"; return 1; }
 }
 
+check_step_overlap() {
+    local step_out step_pid status=0
+    step_out="$(mktemp)"
+    PGAPPNAME=live_switch_test_step psql "$POSTGRES_ACCESS" -X -v ON_ERROR_STOP=on -v step_seconds="$STEP_SECONDS" \
+        -f "$SCRIPT_DIR/step_session.sql" >"$step_out" 2>&1 &
+    step_pid=$!
+    if ! await "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+        WHERE application_name = 'live_switch_test_step' AND datname = current_database() AND wait_event = 'PgSleep')"; then
+        wait "$step_pid" || status=$?
+        cat "$step_out"
+        if [ "$status" -eq 0 ] && grep -q '^SKIPPED' "$step_out"; then
+            rm -f "$step_out"
+            return 0
+        fi
+        rm -f "$step_out"
+        echo "ERROR: the step of prepare_live_switch_idle() did not start"
+        return 1
+    fi
+    psql "$POSTGRES_ACCESS" -X -v ON_ERROR_STOP=on -v step_seconds="$STEP_SECONDS" -f "$SCRIPT_DIR/range_session.sql" 2>&1 || status=$?
+    wait "$step_pid" || status=$?
+    cat "$step_out"
+    rm -f "$step_out"
+    return "$status"
+}
+
 trap stop_concurrent_sessions EXIT
 
 if ! start_concurrent_sessions; then
@@ -128,4 +159,9 @@ if ! output="$(psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on -f "$SCRIPT_DIR/live_
     exit 1
 fi
 echo "$output"
+
+if ! check_step_overlap; then
+    echo "FAILED"
+    exit 1
+fi
 echo "PASSED"

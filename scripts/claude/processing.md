@@ -142,16 +142,23 @@ database (32 min and more on mainnet).
   `live_switch_prep` loop beside the driver (every 30 s, at once after a step, one `psql`
   transaction per step, `application_name=block_explorer_live_switch_prep`; it ends when
   `hafbe_app` is forking or the driver is gone, and logs its server messages with a
-  `live_switch_prep:` prefix). After a replay hafbe reaches HAF's replay head and gets no
+  `live_switch_prep:` prefix as they arrive, so a step's start line shows while it runs).
+  After a replay hafbe reaches HAF's replay head and gets no
   block through HAF's whole index phase (about 2 h on mainnet), so this is where the steps
-  run. `prepare_live_switch_idle()` does nothing once `hafbe_app` is forking or unless it
-  has processed `hive.app_get_irreversible_block()`; it takes the group's `hafd.contexts`
-  rows `FOR NO KEY UPDATE SKIP LOCKED` (after `hive.app_enter_contexts_gate()`): every
-  iteration updates them at its start, so a step never overlaps an iteration in flight
-  and the next one waits for the step to commit (in the driver's parallel balance tracker
-  mode too, whose groups start after it). Once the block is
-  within 100,000 blocks of `hive.get_estimated_hive_head_block()` (`is_near_head()`;
-  whether HAF is ready does not matter), it does one step per call
+  run. `prepare_live_switch_idle()` starts no step once `hafbe_app` is forking, once HAF is
+  ready (`hive.is_instance_ready()`: the first LIVE block comes next and does the rest), or
+  unless it has processed `hive.app_get_irreversible_block()`. A step and a block range never
+  overlap, and an iteration never waits behind a step for HAF's rows (#242): the step takes
+  the transaction advisory lock `live_switch_step_lock_key()` (nothing if a range holds it),
+  then checks the group's `hafd.contexts` rows `FOR NO KEY UPDATE SKIP LOCKED` (after
+  `hive.app_enter_contexts_gate()`) in a subtransaction it rolls back, so it holds neither
+  them nor HAF's gate while it runs (an iteration in flight has them locked: nothing then).
+  Every range's transaction starts with `wait_for_live_switch_step()`, which takes the same
+  lock to its commit and, if a step holds it, logs that step's pid and age and waits for its
+  commit (`[LIVE SWITCH] block range waits for the step ...`, then `waited N s`). In the
+  driver's parallel balance tracker mode the groups start before that wait; the balance
+  tracker's own lock on `period_rollups_backfilled` orders them with a finalize chunk. Once the block is
+  within 100,000 blocks of `hive.get_estimated_hive_head_block()` (`is_near_head()`), it does one step per call
   (`prepare_live_switch_step()`), each committed on its own, logged at its start and with
   its duration, the size of the schema it writes and the step's change of it, and
   whether HAF was ready:
@@ -161,7 +168,8 @@ database (32 min and more on mainnet).
   `account_savings_history`, the balance rollups one account range per call, the savings
   ones, then the freeze request and marker (chunk size
   `custom.btracker_rollup_backfill_chunk_rows`, default 10M history rows; the first
-  `CLUSTER` cannot be split). Each call is logged under the phase it runs and, for a
+  `CLUSTER` cannot be split: its step, and the monolithic one below, log a `WARNING` that a
+  range arriving meanwhile waits for it; splitting it is balance tracker work). Each call is logged under the phase it runs and, for a
   rollup chunk, the account it starts after (`finalize_step_name()`, from the balance
   tracker's `period_rollups_backfill_progress`); done once its
   `period_rollups_maintained()`, which only the last chunk turns true. A balance tracker
@@ -209,7 +217,8 @@ database (32 min and more on mainnet).
   A sync that reaches LIVE first leaves the rest to the first LIVE block.
 - **First LIVE block** (the context not forking yet), in one transaction:
   `finalize_account_ops_count()` (no-op when done), the balance tracker's
-  `finalize_massive_sync_before_forking()`, `request_tables_freeze()`,
+  `finalize_massive_sync_before_forking()` (a `WARNING` naming the phase it starts from when
+  the steps before LIVE left part of it), `request_tables_freeze()`,
   `hive.app_context_set_forking()` (HAF builds the `hive_rowid` index of every
   registered table of both contexts that has no valid one yet; on an older HAF,
   all of them, with a plain `CREATE INDEX`), `register_comment_search_indexes()`, then

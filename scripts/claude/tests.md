@@ -291,6 +291,15 @@ cancels it (skipped when the role may not lock the table so). This part is skipp
 when the role may not update those `hafd` tables. It logs each step's duration. Everything is rolled back; the role must be able to update
 `hafd` tables (`haf_admin`) and be a member of `hafbe_owner` (which is a member of `btracker_owner`). The switch itself (`hive.app_context_set_forking`) needs a HAF at the chain head and
 is not run here: its steps' durations are the `[LIVE SWITCH]` NOTICEs of the block processor.
+Then `run_test.sh` checks a step against a block range in two sessions: `step_session.sql`
+(`application_name=live_switch_test_step`, skipped on a forking context or a role that may not
+update the faked `hafd` tables) replaces `prepare_live_switch_step()` in its transaction with one
+that sleeps `STEP_SECONDS` (10), makes hafbe's block HAF's irreversible one and the estimated head,
+and calls `prepare_live_switch_idle()`: with HAF ready it must do no step, and in HAF's index phase
+the sleeping one. While it sleeps `range_session.sql` takes HAF's contexts gate and the group's
+`hafd.contexts` rows as `hive.app_next_iteration()` does (`lock_timeout` 2 s: the step must hold
+neither), then `wait_for_live_switch_step()` must return only once the step session has left its
+sleep, and within `STEP_SECONDS`. Everything is rolled back.
 
 ### Performance Tests
 JMeter-based load testing to measure endpoint throughput and identify bottlenecks.
