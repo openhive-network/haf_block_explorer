@@ -165,13 +165,19 @@ database (32 min and more on mainnet).
   whether HAF was ready:
   `fill_account_ops_count_ahead(last_block)`, then `create_hafbe_indexes()`, then the
   balance tracker's `finalize_massive_sync_before_forking_step()`, one chunk per call:
-  the key-order rewrite (`CLUSTER`) of `account_balance_history`, then of
-  `account_savings_history`, the balance rollups one account range per call, the savings
+  the key-order rewrite of `account_balance_history`, then of
+  `account_savings_history` (each staged by page range into key-range partitions,
+  truncated, copied back one key range per call, then the rows inserted meanwhile
+  appended), the balance rollups one account range per call, the savings
   ones, then the freeze request and marker (chunk size
-  `custom.btracker_rollup_backfill_chunk_rows`, default 10M history rows; the first
-  `CLUSTER` cannot be split: its step, and the monolithic one below, log a `WARNING` that a
-  range arriving meanwhile waits for it; splitting it is balance tracker work). Each call is logged under the phase it runs and, for a
-  rollup chunk, the account it starts after (`finalize_step_name()`, from the balance
+  `custom.btracker_rollup_backfill_chunk_rows`, default 10M history rows). The rewrite
+  is chunked only while the balance tracker context is non-forking, which hafbe keeps it
+  until these steps are done; in a forking context the balance tracker `CLUSTER`s the
+  table in one call. The monolithic call below logs a `WARNING` that a range arriving
+  meanwhile waits for it. Each call is logged under the phase it runs and, for a
+  rollup chunk, the account it starts after; for a rewrite chunk, its stage
+  (`prepare`, `stage from page N of M`, `truncate`, `copy back key range N of M`,
+  `finish`) (`finalize_step_name()`, from the balance
   tracker's `period_rollups_backfill_progress`); done once its
   `period_rollups_maintained()`, which only the last chunk turns true. A balance tracker
   without the step function gets its monolithic `finalize_massive_sync_before_forking()`
