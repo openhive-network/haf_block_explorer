@@ -25,7 +25,8 @@
 --      (set_forking builds them);
 --   7. no block range's transaction runs a step: log_and_process_blocks() calls none;
 --   8. prepare_live_switch_idle() (hafbe caught up with HAF and waiting, made the estimated head):
---      with every step done, nothing;
+--      with every step done, nothing; live_switch_steps_left() is false then, and true as the
+--      massive sync leaves hafbe and the balance tracker (below);
 --   9. then, the above rolled back to a savepoint so that this transaction holds no lock of it, with
 --      hafbe and the balance tracker as their massive sync leaves them and HAF in its index phase
 --      (not ready, only hafd.blocks' core indexes restored), nothing far from the head, and near it,
@@ -337,6 +338,9 @@ BEGIN
   IF hive.app_is_forking('hafbe_bal') OR hive.app_is_forking('hafbe_app') THEN
     RAISE EXCEPTION 'building the rowid indexes switched a context to forking';
   END IF;
+  IF hafbe_app.live_switch_steps_left('hafbe_bal') THEN
+    RAISE EXCEPTION 'live_switch_steps_left() is true with every step done';
+  END IF;
   RAISE NOTICE 'rowid index steps: %', __rowid_steps;
 END
 $$;
@@ -447,6 +451,9 @@ BEGIN
   END IF;
   IF pg_temp.held_unrestored_haf_tables() <> '{}' THEN
     RAISE EXCEPTION 'the setup locked hafd tables HAF has not restored: %', pg_temp.held_unrestored_haf_tables();
+  END IF;
+  IF NOT hafbe_app.live_switch_steps_left('hafbe_bal') THEN
+    RAISE EXCEPTION 'live_switch_steps_left() is false as the massive sync leaves hafbe and the balance tracker';
   END IF;
 
   -- caught up, far from the head: nothing

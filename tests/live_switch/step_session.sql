@@ -2,7 +2,8 @@
 -- (application_name live_switch_test_step): prepare_live_switch_idle() with hafbe caught up with
 -- HAF's last irreversible block, made the estimated head, and its step replaced by one that sleeps
 -- for :step_seconds and returns 'sleeping step':
---   1. HAF ready: no step, whatever is left (the first LIVE block comes next and does it);
+--   1. HAF ready and no step left that keeps the contexts non-forking (live_switch_steps_left()
+--      replaced with FALSE): no step (the first LIVE block comes next and does the rest);
 --   2. HAF in its index phase: the step, which run_test.sh's range session overlaps.
 -- Runs as a role that may update hafd tables (haf_admin). Skipped on a forking context. Everything
 -- is rolled back.
@@ -44,6 +45,13 @@ BEGIN
   RETURN 'sleeping step';
 END
 $$;
+CREATE OR REPLACE FUNCTION hafbe_app.live_switch_steps_left(_context_btracker hive.context_name)
+RETURNS BOOLEAN
+LANGUAGE sql STABLE
+AS
+$$
+  SELECT FALSE
+$$;
 RESET ROLE;
 
 -- HAF ready
@@ -58,9 +66,9 @@ BEGIN
   END IF;
   __step := hafbe_app.prepare_live_switch_idle('hafbe_app', 'hafbe_bal');
   IF __step IS NOT NULL THEN
-    RAISE EXCEPTION 'prepare_live_switch_idle() did % with HAF ready', __step;
+    RAISE EXCEPTION 'prepare_live_switch_idle() did % with HAF ready and no step left', __step;
   END IF;
-  RAISE NOTICE 'HAF ready: no step';
+  RAISE NOTICE 'HAF ready, no step left: no step';
 END
 $$;
 

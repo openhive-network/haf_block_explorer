@@ -295,11 +295,25 @@ Then `run_test.sh` checks a step against a block range in two sessions: `step_se
 (`application_name=live_switch_test_step`, skipped on a forking context or a role that may not
 update the faked `hafd` tables) replaces `prepare_live_switch_step()` in its transaction with one
 that sleeps `STEP_SECONDS` (10), makes hafbe's block HAF's irreversible one and the estimated head,
-and calls `prepare_live_switch_idle()`: with HAF ready it must do no step, and in HAF's index phase
-the sleeping one. While it sleeps `range_session.sql` takes HAF's contexts gate and the group's
+and calls `prepare_live_switch_idle()`: with HAF ready and `live_switch_steps_left()` replaced with
+false it must do no step, and in HAF's index phase the sleeping one. While it sleeps `range_session.sql` takes HAF's contexts gate and the group's
 `hafd.contexts` rows as `hive.app_next_iteration()` does (`lock_timeout` 2 s: the step must hold
 neither), then `wait_for_live_switch_step()` must return only once the step session has left its
 sleep, and within `STEP_SECONDS`. Everything is rolled back.
+Last, `deferred_forking.sql` (skipped on a forking context, or when the role may not update the
+faked `hafd` tables nor replace `hive.app_context_set_forking` and `hive.app_state_providers_update`)
+fakes HAF ready, hafbe caught up with its irreversible block near the head and both contexts in the
+`live` stage, replaces the steps and `live_switch_steps_left()` with two counted fake steps, and the
+processing functions, the state providers and the first LIVE block's finalize calls with recorders
+(the switch replaced by one that sets `hafd.contexts.is_forking`). Alternating
+`log_and_process_blocks()` (ranges past hafbe's block) and `prepare_live_switch_idle()`: both
+ranges before the last step must go through `btracker_massive_processing()` and
+`hafbe_app.massive_processing()` and leave the contexts non-forking, the idle calls must do one
+step each and then nothing, and only the range after the last step may switch to forking, through
+the LIVE paths (`btracker_process_blocks()`, `process_blocks()`); the range after it must not switch
+again. `live_switch.sql` also checks that the real `live_switch_steps_left()` is false with every
+step done and true as the massive sync leaves hafbe and the balance tracker. Everything is rolled
+back.
 
 ### Performance Tests
 JMeter-based load testing to measure endpoint throughput and identify bottlenecks.

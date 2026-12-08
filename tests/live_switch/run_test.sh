@@ -20,6 +20,10 @@
 # ready), and range_session.sql, started meanwhile, must lock the group's hafd.contexts rows at
 # once, as hive.app_next_iteration() does, and start its range within the rest of the step.
 #
+# Last, deferred_forking.sql: with HAF ready and two steps left, block ranges stay non-forking
+# (processed as massive ones) while prepare_live_switch_idle() does the steps between them, and
+# only the range after the last step switches the contexts to forking.
+#
 # EXIT CODES:
 #   0 - Passed
 #   1 - Failed
@@ -164,4 +168,11 @@ if ! check_step_overlap; then
     echo "FAILED"
     exit 1
 fi
+
+if ! output="$(psql "$POSTGRES_ACCESS" -X -v ON_ERROR_STOP=on -f "$SCRIPT_DIR/deferred_forking.sql" 2>&1)"; then
+    echo "$output"
+    echo "FAILED"
+    exit 1
+fi
+echo "$output"
 echo "PASSED"
